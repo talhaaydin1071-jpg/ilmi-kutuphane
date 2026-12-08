@@ -1,0 +1,56 @@
+# PROJE ŞARTNAMESİ: Ortak İlmî Kütüphane & Akıllı Markdown Dönüştürücü
+
+## 1. Sistemin Amacı ve Genel Çalışma Mantığı
+Arkadaş grubumuzla (ortak Google AI Ultra aile hesabı) kullanacağımız, 7/24 bulutta (Streamlit) çalışacak açık kaynaklı bir web uygulaması yapılacaktır. Uygulama yüklenen PDF (dijital veya taranmış resim), Word (.docx) ve E-Book (.epub) dosyalarını LLM'lerin (NotebookLM vb.) en iyi anlayacağı yapıda Markdown (.md) formatına çevirecek, şüpheli kelimeleri mukabele (kontrol) ettirecek ve ortak Google Drive klasörüne Hicrî/Miladî asır bazlı olarak arşivleyecektir.
+
+## 2. Kesinlikle Uyulacak 6 İş Akışı Kuralı (Sırasıyla)
+
+### Kural 1: Sağ Üstte Canlı Cloud Kota Sayacı (`modules/quota_guard.py`)
+- Uygulama ekranının sağ üst köşesinde her zaman Google Cloud / Gemini API aylık bütçesi, harcanan tutar ve kalan tahmini sayfa hakkı görünmelidir.
+- Bu veri ortak kütüphane klasöründeki `sistem_verisi/kota_sayaci.json` dosyasından okunur ve her Cloud OCR işleminde harcanan token/sayfa maliyeti anında düşülür.
+- Kalan bakiye $0.50 altına düşerse veya biterse "Kota Bitti" uyarısı verilir ve Cloud OCR motoru otomatik kilitlenir (sadece ücretsiz yerel çevirilere izin verilir).
+
+### Kural 2: Önce Drive Araması ve Sıfır Tekrar (`modules/drive_lookup.py`)
+- Kullanıcı bir kitap adı yazdığında veya dosya yüklediğinde sistem önce `sistem_verisi/arsiv_indeksi.json` dosyasını ve ortak Drive klasörlerini tarar.
+- Hem dosyanın `SHA-256` parmak izine hem de kitap/cilt adına (`rapidfuzz` ile) bakar.
+- Eğer o kitabın ilgili cildi zaten Markdown olarak Drive'da varsa **kesinlikle tekrar çeviri yapmaz (0 kota harcar)**; doğrudan Drive'daki hazır `.md` dosyalarını ekrana getirir ve indirme/görüntüleme imkanı sunar.
+
+### Kural 3: Akıllı Hibrit Dönüştürücü (`modules/smart_converter.py`)
+- **Ücretsiz Yerel Çeviri (0 Kota):** Yüklenen dosya `.docx`, `.epub` ise (`markitdown` / `python-docx` / `ebooklib` ile) veya metni düzgün seçilebilen dijital bir PDF ise (`pymupdf4llm` ve `PyMuPDF` ile) Google Cloud'a hiç gitmeden yerel olarak Markdown'a çevrilir. (Arapça PDF'lerde metin katmanı bozuk/ters ise otomatik olarak taranmış PDF kabul edilir).
+- **Cloud OCR (Kotaya Bağlı):** Dosya taranmış (resim) PDF ise, önce `quota_guard` üzerinden kota kontrol edilir. Kota varsa sayfalar `PyMuPDF` (`fitz`) ile yüksek çözünürlüklü resme çevrilip `google-genai` (`gemini-2.5-flash`) modeline sayfa sayfa gönderilir.
+- **Şüpheli Kelime Kuralı (Çok Kritik):** Gemini'ye verilen sistem talimatında (system prompt) şu kesin emir yer alır: *"Metni hiçbir kelimeyi atlamadan birebir Markdown'a çevir. Silik, okunaksız veya %95'in altında emin olduğun kelimeleri ASLA tahmin etme ve uydurma; tam o kelimenin olduğu yere `[⚠️ŞÜPHELİ: okunuş1 / okunuş2]` etiketi koy."*
+
+### Kural 4: Yan Yana Mukabele (Kontrol) Ekranı (`modules/mukabele_ui.py`)
+- Çeviri tamamlandığında dosya hemen Drive'a kaydedilmez; önce Mukabele (Kontrol) ekranı açılır.
+- Çevrilen metin içinde `[⚠️ŞÜPHELİ:` etiketi geçen tüm sayfalar ve kelimeler yukarıda uyarı listesi olarak gösterilir.
+- Ekran iki sütuna bölünür: **Sol sütunda** orijinal PDF sayfasının resmi (`PyMuPDF` ile render edilmiş görüntü), **Sağ sütunda** ise o sayfanın düzenlenebilir Markdown metin alanı (`st.text_area`) yer alır.
+- Kullanıcı şüpheli yerleri kontrol edip düzelttikten sonra **"Tamam / Onayla ve Arşivle"** butonuna basar.
+
+### Kural 5: LLM (NotebookLM) Uygunluk ve Bölümleme (`modules/llm_formatter.py`)
+- Kullanıcı onayladığında metin LLM'ler için standartlaştırılır. Her sayfa başına `<!-- [Cilt: X, Sayfa: Y] -->` etiketi konur, başlıklar (`#`, `##`) ve dipnotlar düzenlenir.
+- Her cilt için iki ayrı çıktı üretilir:
+  1. Cildin tamamını içeren tek parça dosya: `{Kitap_Adi}_Cilt_{XX}_TAM.md`
+  2. NotebookLM gibi araçlara kolay yüklenmesi için bâb başlıklarına veya 80-100 sayfalık dilimlere bölünmüş alt klasör: `LLM_Bolumleri_Cilt_{XX}/Cilt_{XX}_Bolum_{YY}.md`
+
+### Kural 6: Gemini ile Künye Tespiti ve Asır Bazlı Drive Arşivleme (`modules/century_archiver.py`)
+- Kullanıcı "Tamam" dedikten sonra, kitabın ilk 3 sayfasının metni/görseli ve dosya adı `gemini-2.5-flash` modeline gönderilir ve Structured JSON olarak şu bilgiler alınır:
+  `kitap_adi`, `muellif`, `vefat_hicri`, `vefat_miladi`, `hicri_asir` (örn: 5), `miladi_yy` (örn: 11), `cilt_no` (örn: 1).
+- Asır klasörü adı hem Hicrî hem Miladî birlikte olacak şekilde oluşturulur: `05_Hicri_5_Asir (Miladi_11_YY)`
+- **En Önemli Klasör Kuralı:** Bir kitabın tüm ciltleri, o kitabın adını ve müellifini taşıyan **tek bir klasörün içinde** toplanır. Yeni bir cilt çevrildiğinde yeni kitap klasörü açılmaz, mevcut kitap klasörünün içine eklenir.
+
+## 3. Kesin Klasör ve Dosya Hiyerarşisi
+```text
+Ortak_Ilmi_Kutuphane/
+ ├── sistem_verisi/
+ │    ├── arsiv_indeksi.json
+ │    └── kota_sayaci.json
+ └── 05_Hicri_5_Asir (Miladi_11_YY)/
+      └── el-Mebsut - Şemsüleimme es-Serahsi (v. 483 H - 1090 M)/
+           ├── künye_ve_fihrist.json
+           ├── el-Mebsut_Cilt_01_TAM.md
+           ├── el-Mebsut_Cilt_02_TAM.md
+           ├── LLM_Bolumleri_Cilt_01/
+           │    ├── Cilt_01_Bolum_01 (s.1-100).md
+           │    └── Cilt_01_Bolum_02 (s.101-200).md
+           └── LLM_Bolumleri_Cilt_02/
+                └── ...

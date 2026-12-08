@@ -1,0 +1,24 @@
+# Gizli Anahtarlar, Kalıcı Ayarlar, OAuth Kimlik Bilgileri ve Cloud Secrets Kopyası
+token.json
+client_secret*.json
+service_account*.json
+ayarlar.json
+kullanim_kotasi.json
+STREAMLIT_SECRETS_KOPYALA.txt
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Yerel Kütüphane, OCR Checkpoint Kayıtları ve Python Önbellek Klasörleri
+Ortak_Ilmi_Kutuphane/
+*checkpoint*
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Sanal Ortam ve İşletim Sistemi Dosyaları
+.venv/
+venv/
+env/
+.DS_Store
+Thumbs.db
