@@ -1603,7 +1603,9 @@ class StorageManager:
                     pending_files += 1
                     if len(parts) == 1 and fn.lower().endswith(".md"):
                         pending_book_items.add(rel_file)
-                    elif len(parts) >= 2:
+                    elif len(parts) >= 3:
+                        pending_book_items.add(f"{parts[0]}/{parts[1]}/{parts[2]}")
+                    elif len(parts) == 2:
                         pending_book_items.add(f"{parts[0]}/{parts[1]}")
 
         return {
@@ -1861,15 +1863,18 @@ class StorageManager:
                 local_idx = json.loads(local_index_path.read_text(encoding="utf-8"))
                 drive_idx = self.read_json(ARCHIVE_INDEX_FILENAME)
 
-                # Yerel indeksteki tekil `.md` yollarını yüklenen gerçek Drive ID'leriyle eşleştirip Drive indeksine birleştir
+                # Yerel indeksteki 4 katmanlı (`Asır/Müellif/Kitap/المجلد 01.md`) ve eski yolları gerçek Drive ID'leriyle eşleştir
                 def _book_unique_key(bk: Dict[str, Any]) -> str:
                     c_d = bk.get("asir_klasoru", "")
+                    m_d = bk.get("muellif_klasoru", "")
+                    b_d = bk.get("kitap_klasoru", "")
+                    if m_d and b_d:
+                        return f"{c_d}/{m_d}/{b_d}"
                     vols = bk.get("ciltler", [])
                     first_fn = ""
                     if vols:
                         first_fn = vols[0].get("dosya_adi") or vols[0].get("tam_dosya_adi") or ""
-                    b_d = bk.get("kitap_klasoru", "")
-                    return f"{c_d}/{first_fn or b_d or bk.get('kitap_adi', '')}"
+                    return f"{c_d}/{b_d or first_fn or bk.get('kitap_adi', '')}"
 
                 merged_books_by_key: Dict[str, Dict[str, Any]] = {}
                 for d_book in drive_idx.get("kitaplar", []):
@@ -1877,25 +1882,34 @@ class StorageManager:
 
                 for l_book in local_idx.get("kitaplar", []):
                     c_dir = l_book.get("asir_klasoru", "")
+                    m_dir = l_book.get("muellif_klasoru", "")
                     b_dir = l_book.get("kitap_klasoru", "")
                     drive_book = copy.deepcopy(l_book)
                     if c_dir in folder_rel_to_id:
                         drive_book["asir_klasoru_id"] = folder_rel_to_id[c_dir]
-                    if b_dir and f"{c_dir}/{b_dir}" in folder_rel_to_id:
+                    if m_dir and f"{c_dir}/{m_dir}" in folder_rel_to_id:
+                        drive_book["muellif_klasoru_id"] = folder_rel_to_id[f"{c_dir}/{m_dir}"]
+                    if m_dir and b_dir and f"{c_dir}/{m_dir}/{b_dir}" in folder_rel_to_id:
+                        drive_book["kitap_klasoru_id"] = folder_rel_to_id[f"{c_dir}/{m_dir}/{b_dir}"]
+                    elif b_dir and f"{c_dir}/{b_dir}" in folder_rel_to_id:
                         drive_book["kitap_klasoru_id"] = folder_rel_to_id[f"{c_dir}/{b_dir}"]
 
                     for vol in drive_book.get("ciltler", []):
                         md_name = vol.get("dosya_adi") or vol.get("tam_dosya_adi") or ""
-                        direct_rel = f"{c_dir}/{md_name}" if md_name else ""
+                        four_layer_rel = (
+                            f"{c_dir}/{m_dir}/{b_dir}/{md_name}"
+                            if (c_dir and m_dir and b_dir and md_name)
+                            else ""
+                        )
                         nested_rel = f"{c_dir}/{b_dir}/{md_name}" if (b_dir and md_name) else ""
-                        if direct_rel and direct_rel in synced_files_map:
-                            drv_fid = synced_files_map[direct_rel]["drive_id"]
-                            vol["dosya_id"] = drv_fid
-                            vol["tam_dosya_id"] = drv_fid
-                        elif nested_rel and nested_rel in synced_files_map:
-                            drv_fid = synced_files_map[nested_rel]["drive_id"]
-                            vol["dosya_id"] = drv_fid
-                            vol["tam_dosya_id"] = drv_fid
+                        direct_rel = f"{c_dir}/{md_name}" if md_name else ""
+                        for cand_rel in (four_layer_rel, nested_rel, direct_rel):
+                            if cand_rel and cand_rel in synced_files_map:
+                                drv_fid = synced_files_map[cand_rel]["drive_id"]
+                                vol["dosya_id"] = drv_fid
+                                vol["tam_dosya_id"] = drv_fid
+                                vol["goreli_yol"] = cand_rel
+                                break
 
                     merged_books_by_key[_book_unique_key(drive_book)] = drive_book
 

@@ -411,6 +411,44 @@ class DriveLookup:
                             for n_str in (normalize_title(guess_ar), normalize_title(guess_tr)):
                                 if len(n_str) >= 3 and (n_str, 1) not in exact_title_map:
                                     exact_title_map[(n_str, 1)] = synth_entry
+                        elif item_entry.is_dir():
+                            # 4 katmanlı yapı: Asır -> Müellif -> Kitap -> المجلد XX.md
+                            for book_entry in os.scandir(item_entry.path):
+                                if not book_entry.is_dir() or book_entry.name in indexed_names:
+                                    continue
+                                for md_entry in os.scandir(book_entry.path):
+                                    if not (md_entry.is_file() and md_entry.name.lower().endswith(".md")):
+                                        continue
+                                    m_vol_no = re.search(r"(\d+)", md_entry.name.translate(_EASTERN_DIGITS))
+                                    v_no = int(m_vol_no.group(1)) if m_vol_no else 1
+                                    synth_book_4 = {
+                                        "kitap_adi_arapca": book_entry.name,
+                                        "kitap_adi_turkce": book_entry.name,
+                                        "kitap_adi": book_entry.name,
+                                        "muellif": item_entry.name,
+                                        "vefat_hicri": "?",
+                                        "vefat_miladi": "?",
+                                        "asir_klasoru": c_entry.name,
+                                        "muellif_klasoru": item_entry.name,
+                                        "kitap_klasoru": book_entry.name,
+                                    }
+                                    synth_vol_4 = {
+                                        "cilt_no": v_no,
+                                        "cilt_adi_arapca": f"المجلد {v_no:02d}",
+                                        "dosya_adi": md_entry.name,
+                                        "dosya_id": md_entry.path,
+                                        "tam_dosya_adi": md_entry.name,
+                                        "tam_dosya_id": md_entry.path,
+                                        "goreli_yol": f"{c_entry.name}/{item_entry.name}/{book_entry.name}/{md_entry.name}",
+                                        "sayfa_sayisi": "?",
+                                        "donusturme_yontemi": "Yerel Kütüphane",
+                                    }
+                                    norm_b = normalize_title(book_entry.name)
+                                    if len(norm_b) >= 3 and (norm_b, v_no) not in exact_title_map:
+                                        exact_title_map[(norm_b, v_no)] = {
+                                            "book": synth_book_4,
+                                            "volume": synth_vol_4,
+                                        }
         except Exception:
             pass
 

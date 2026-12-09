@@ -64,12 +64,14 @@ MUKABELE_SYSTEM_PROMPT = (
 
 GEMINI_OCR_MODEL = "gemini-2.5-flash"
 GEMINI_FALLBACK_OCR_MODEL = "gemini-2.0-flash"
-OCR_RENDER_DPI = 180
+OCR_RENDER_DPI = 150
 OCR_JPEG_QUALITY = 85
-OCR_CHUNK_SIZE = 10
-DEFAULT_OCR_MAX_WORKERS = 8
+DEFAULT_OCR_MAX_WORKERS = 24
+OCR_SLIDING_WINDOW_SIZE = 32
+OCR_CHECKPOINT_INTERVAL = 20
+OCR_CHUNK_SIZE = OCR_CHECKPOINT_INTERVAL
 OCR_HTTP_TIMEOUT_MS = 45000
-OCR_FUTURE_TIMEOUT_SEC = 50.0
+OCR_FUTURE_TIMEOUT_SEC = 55.0
 OCR_MAX_PAGE_RETRIES = 2
 
 # `[?]`, `[⚠️ŞÜPHELİ: ...]` veya `[Sayfa X OCR zaman aşımı ...]` etiketlerini yakalar
@@ -1669,30 +1671,26 @@ class SmartConverter:
         filename: str = "",
         dpi: int = OCR_RENDER_DPI,
         max_workers: int = DEFAULT_OCR_MAX_WORKERS,
-        chunk_size: int = OCR_CHUNK_SIZE,
+        chunk_size: int = OCR_CHECKPOINT_INTERVAL,
+        max_in_flight: int = OCR_SLIDING_WINDOW_SIZE,
         use_checkpoint: bool = True,
         progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """KİLİTLENMEZ (ZERO-DEADLOCK) AKILLI PAKET MİMARİSİYLE PARALEL OCR MOTORU:
+        """TIER-1 TAM HIZ KESİNTİSİZ KAYAR PENCERE (SLIDING WINDOW) OCR MOTORU:
 
-        1. SIFIR PYMUPDF THREAD ÇAKIŞMASI:
-           - Sayfalar 10'arlı paketler (`chunk_size=10`) halinde işlenir.
-           - Önce ANA THREAD üzerinde yalnızca o 10 sayfa 180 DPI Gri Tonlamalı (`fitz.csGRAY`) `%85` JPEG
-             `bytes` listesine çevrilir ve `fitz.Document` hemen kapatılır!
-           - Worker thread'lere ASLA `fitz.Document` veya `page` nesnesi gönderilmez; yalnızca saf
-             `image_bytes` ve `page_num` gönderilir (RAM şişmez, MuPDF C kilidi %0).
-        2. KESİN ZAMAN AŞIMI (SONSUZ BEKLEME ENGELİ):
-           - Her API istemcisinde `http_options={'timeout': 45000}` (45 sn) ve her görev üzerinde kesin
-             50 sn (`future.result` / deadline) zaman aşımı uygulanır; `pool.shutdown(wait=False)` ile
-             asılı soketlerin ana döngüyü kilitlemesi imkânsızdır.
-           - Yanıt vermeyen sayfa en fazla 2 kez yeniden denenir; yine olmazsa
-             `[Sayfa X OCR zaman aşımı - tekrar denenecek]` notu düşülüp sıradaki pakete geçilir.
-        3. MALİYETİ 5X DÜŞÜREN `thinking_budget=0`:
-           - `gemini-2.5-flash` üzerinde `thinking_budget=0` + `temperature=0.0` zorunlu aktiftir
-             (desteklenmeyen SDK ortamında otomatik `gemini-2.0-flash`).
-        4. STABİL 8 KANAL & HER 10 SAYFALIK PAKETTE CHECKPOINT:
-           - Her 10 sayfalık paket bittiğinde çevrilen metin diske (checkpoint) kaydedilir; internet
-             veya elektrik kesilse bile aynı kitap tekrar başlatıldığında kaldığı sayfadan devam eder!
+        1. PAKET BEKLEME BARİYERİ YOKTUR:
+           - Tek bir paylaşımlı `genai.Client` (HTTP bağlantı havuzu ortak) ve
+             `ThreadPoolExecutor(max_workers=24)` kullanılır.
+           - Aynı anda en fazla 32 aktif sayfa (`max_in_flight=32`) havuzda tutulur.
+           - Bir sayfa tamamlandığı saniye diğer kanalları beklemeden sıradaki sayfa
+             ANA THREAD üzerinde 150 DPI Gri-JPEG (`%85` kalite) olarak üretilip havuza beslenir.
+        2. SIFIR PYMUPDF THREAD ÇAKIŞMASI & DÜŞÜK RAM:
+           - `fitz.Document` yalnızca ana thread'de okunur; worker thread'lere sadece saf
+             `jpeg_bytes` gönderilir. Bellekte aynı anda en fazla 32 sayfanın JPEG verisi bulunur.
+        3. ARKA PLAN CHECKPOINT (HER 20 SAYFADA BİR):
+           - Her 20 yeni sayfada bir ayrı tek-kanallı arka plan yazıcısı (`ckpt_pool`)
+             hem JSON checkpoint'i hem sıralı kısmi `.md` dosyasını ve kota sayacını
+             ana kayar pencereyi hiç duraklatmadan diske kaydeder.
         """
         initial_status = self.quota_guard.get_status()
         if initial_status["kilitli"]:
@@ -1709,21 +1707,20 @@ class SmartConverter:
         from google import genai
         from google.genai import types
 
-        probe_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        try:
-            total_doc_pages = len(probe_doc)
-        finally:
-            probe_doc.close()
+        fitz_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        total_doc_pages = len(fitz_doc)
 
         s_page = max(1, int(start_page))
         e_page = min(total_doc_pages, int(end_page or total_doc_pages))
         if s_page > e_page:
+            fitz_doc.close()
             raise ValueError("Başlangıç sayfası bitiş sayfasından büyük olamaz.")
 
         target_page_numbers = list(range(s_page, e_page + 1))
         total_selected = len(target_page_numbers)
-        workers = max(1, min(int(max_workers or DEFAULT_OCR_MAX_WORKERS), 8, total_selected))
-        batch_len = max(1, int(chunk_size or OCR_CHUNK_SIZE))
+        workers = max(1, min(int(max_workers or DEFAULT_OCR_MAX_WORKERS), 24, total_selected))
+        window_limit = max(workers, min(int(max_in_flight or OCR_SLIDING_WINDOW_SIZE), 32))
+        ckpt_every = max(5, int(chunk_size or OCR_CHECKPOINT_INTERVAL))
 
         active_model_box = [GEMINI_OCR_MODEL]
         model_init, ocr_gen_config = self._resolve_ocr_model_and_config(types)
@@ -1731,7 +1728,19 @@ class SmartConverter:
         cfg_box = [ocr_gen_config]
         model_switch_lock = threading.Lock()
 
-        # ── CHECKPOINT YÜKLEME (YARIM KALAN KİTABI KALDIĞI SAYFADAN DEVAM ETTİR) ──
+        # Tek bir paylaşımlı `genai.Client` nesnesi (TLS ve HTTP havuzu tüm 24 kanalda ortak kullanılır)
+        try:
+            shared_client = genai.Client(
+                api_key=self.gemini_api_key,
+                http_options=types.HttpOptions(timeout=OCR_HTTP_TIMEOUT_MS),
+            )
+        except Exception:
+            shared_client = genai.Client(
+                api_key=self.gemini_api_key,
+                http_options={"timeout": OCR_HTTP_TIMEOUT_MS},
+            )
+
+        # ── CHECKPOINT YÜKLEME ──
         sha_short, ckpt_json_path, partial_md_path = self._get_checkpoint_paths(pdf_bytes)
         completed_pages_map: Dict[int, Dict[str, Any]] = {}
         resumed_count = 0
@@ -1762,21 +1771,26 @@ class SmartConverter:
             else:
                 pending_pages.append(p_no)
 
-        recent_api_latencies: collections.deque[float] = collections.deque(maxlen=16)
+        recent_api_latencies: collections.deque[float] = collections.deque(maxlen=24)
         rate_limit_lock = threading.Lock()
         rate_limit_429_box = [0]
         timeout_pages_count = 0
         total_in_tokens = 0
         total_candidates_tokens = 0
         total_thoughts_tokens = 0
+        unflushed_in_tok = 0
+        unflushed_cand_tok = 0
+        unflushed_thought_tok = 0
+        unflushed_pages_cnt = 0
+        last_ckpt_done_count = 0
         total_jpeg_bytes = 0
         fresh_done_count = 0
         running_cost = 0.0
         stopped_due_to_quota = False
         initial_remaining = float(initial_status["kalan_usd"])
+        lock_threshold = float(initial_status.get("kilit_esigi_usd", 0.50))
         t_ocr_start = time.perf_counter()
 
-        # Checkpoint'ten hazır gelen sayfalar varsa başlangıç durumunu hemen arayüze bildir
         if resumed_count > 0 and progress_callback:
             progress_callback(
                 resumed_count,
@@ -1795,26 +1809,6 @@ class SmartConverter:
                 },
             )
 
-        # Her thread kendi 45 sn kesin HTTP zaman aşımlı `genai.Client` nesnesini kullanır
-        tls = threading.local()
-
-        def _get_thread_client_with_45s_timeout() -> Any:
-            w_client = getattr(tls, "client", None)
-            if w_client is None:
-                try:
-                    http_opts = types.HttpOptions(timeout=OCR_HTTP_TIMEOUT_MS)
-                    w_client = genai.Client(
-                        api_key=self.gemini_api_key,
-                        http_options=http_opts,
-                    )
-                except Exception:
-                    w_client = genai.Client(
-                        api_key=self.gemini_api_key,
-                        http_options={"timeout": OCR_HTTP_TIMEOUT_MS},
-                    )
-                tls.client = w_client
-            return w_client
-
         def _extract_tokens(usage_meta: Any) -> Tuple[int, int, int]:
             if usage_meta is None:
                 return 0, 0, 0
@@ -1830,18 +1824,24 @@ class SmartConverter:
                 int(getattr(usage_meta, "thoughts_token_count", 0) or 0),
             )
 
-        def _single_page_api_attempt(
+        started_tracker: Dict[concurrent.futures.Future[Dict[str, Any]], float] = {}
+        tracker_lock = threading.Lock()
+
+        def _single_page_api_worker(
             page_num: int,
             jpeg_bytes: bytes,
-            started_tracker: Dict[int, float],
-            tracker_lock: threading.Lock,
+            attempt_idx: int,
+            fut_box: List[Any],
         ) -> Dict[str, Any]:
-            """YALNIZCA saf `page_num` ve `jpeg_bytes` alır (`fitz` nesnesi KESİNLİKLE yoktur!)."""
+            """Paylaşımlı `shared_client` üzerinden tek sayfayı OCR yapar (`fitz` nesnesi içermez)."""
+            if attempt_idx > 0:
+                time.sleep(1.2 * attempt_idx + random.uniform(0.05, 0.35))
+
             t_req0 = time.perf_counter()
             with tracker_lock:
-                started_tracker[page_num] = t_req0
+                if fut_box:
+                    started_tracker[fut_box[0]] = t_req0
 
-            w_client = _get_thread_client_with_45s_timeout()
             user_prompt = (
                 f"Bu görüntü eserin {page_num}. sayfasıdır (tek bağımsız sayfa). "
                 "Sayfadaki ana metni ve çizgi altındaki tüm dipnotları tek bir kelime veya satır bile atlamadan, "
@@ -1855,7 +1855,7 @@ class SmartConverter:
                 cur_cfg = cfg_box[0]
 
             try:
-                response = w_client.models.generate_content(
+                response = shared_client.models.generate_content(
                     model=cur_model,
                     contents=[
                         types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
@@ -1877,7 +1877,7 @@ class SmartConverter:
                         )
                         fb_model = active_model_box[0]
                         fb_cfg = cfg_box[0]
-                    response = w_client.models.generate_content(
+                    response = shared_client.models.generate_content(
                         model=fb_model,
                         contents=[
                             types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
@@ -1913,7 +1913,7 @@ class SmartConverter:
                 return
             done_total = resumed_count + fresh_done_count
             elapsed_s = max(0.001, time.perf_counter() - t_ocr_start)
-            avg_lat_16 = (
+            avg_lat = (
                 sum(recent_api_latencies) / len(recent_api_latencies)
                 if recent_api_latencies
                 else 0.0
@@ -1929,7 +1929,7 @@ class SmartConverter:
                     "cost_usd": page_cost_val,
                     "running_cost_usd": running_cost,
                     "pages_per_sec": round(fresh_done_count / elapsed_s, 2),
-                    "avg_api_latency_16_sec": round(avg_lat_16, 2),
+                    "avg_api_latency_16_sec": round(avg_lat, 2),
                     "rate_limit_429_count": cur_429,
                     "avg_jpeg_kb": round(
                         (total_jpeg_bytes / max(1, fresh_done_count)) / 1024.0, 1
@@ -1943,174 +1943,232 @@ class SmartConverter:
                 },
             )
 
-        # ── 10'ARLI AKILLI PAKETLER (CHUNK=10) DÖNGÜSÜ ──
-        for chunk_offset in range(0, len(pending_pages), batch_len):
-            if not self.quota_guard.is_quota_available():
-                stopped_due_to_quota = True
-                break
+        ckpt_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
-            chunk_nums = pending_pages[chunk_offset : chunk_offset + batch_len]
-
-            # ADIM A: YALNIZCA ANA THREAD'DE 10 SAYFAYI 180 DPI GRİ %85 JPEG BAYTLARINA ÇEVİR VE DOC'U KAPAT!
-            chunk_jpegs: Dict[int, bytes] = {}
-            doc_chunk = fitz.open(stream=pdf_bytes, filetype="pdf")
-            try:
-                for p_no in chunk_nums:
-                    chunk_jpegs[p_no] = self._render_page_grayscale_jpeg(
-                        doc_chunk[p_no - 1], dpi=dpi, jpg_quality=OCR_JPEG_QUALITY
-                    )
-            finally:
-                doc_chunk.close()
-
-            # ADIM B: SAF `bytes` LİSTESİNİ 8 PARALEL KANALDAN KESİN 45s/50s TIMEOUT + MAX 2 RETRY İLE GÖNDER!
-            pages_to_attempt = list(chunk_nums)
-            chunk_in_tok = 0
-            chunk_cand_tok = 0
-            chunk_thought_tok = 0
-            chunk_completed_count = 0
-
-            for attempt_idx in range(OCR_MAX_PAGE_RETRIES + 1):
-                if not pages_to_attempt:
-                    break
-                if attempt_idx > 0:
-                    time.sleep(2.0 * attempt_idx + random.uniform(0.1, 0.4))
-
-                retry_next_round: List[int] = []
-                started_tracker: Dict[int, float] = {}
-                tracker_lock = threading.Lock()
-                pool = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(workers, len(pages_to_attempt))
-                )
-                try:
-                    fut_to_pno: Dict[concurrent.futures.Future[Dict[str, Any]], int] = {
-                        pool.submit(
-                            _single_page_api_attempt,
-                            p_no,
-                            chunk_jpegs[p_no],
-                            started_tracker,
-                            tracker_lock,
-                        ): p_no
-                        for p_no in pages_to_attempt
-                    }
-                    remaining_futs = set(fut_to_pno.keys())
-                    round_born_at = time.perf_counter()
-
-                    while remaining_futs:
-                        done_futs, remaining_futs = concurrent.futures.wait(
-                            remaining_futs,
-                            timeout=1.0,
-                            return_when=concurrent.futures.FIRST_COMPLETED,
+        def _schedule_bg_checkpoint(
+            pages_snapshot: Dict[int, Dict[str, Any]],
+            in_tok_delta: int,
+            cand_tok_delta: int,
+            thought_tok_delta: int,
+            pages_delta: int,
+            model_name: str,
+        ) -> None:
+            def _writer() -> None:
+                if use_checkpoint and pages_snapshot:
+                    try:
+                        self._save_ocr_checkpoint_atomic(
+                            ckpt_json_path=ckpt_json_path,
+                            partial_md_path=partial_md_path,
+                            filename=filename,
+                            sha_short=sha_short,
+                            dpi=dpi,
+                            pages_dict=pages_snapshot,
                         )
+                    except Exception:
+                        pass
+                if (in_tok_delta + cand_tok_delta + thought_tok_delta) > 0:
+                    try:
+                        self.quota_guard.record_usage(
+                            usage_metadata={
+                                "prompt_token_count": in_tok_delta,
+                                "candidates_token_count": cand_tok_delta,
+                                "thoughts_token_count": thought_tok_delta,
+                            },
+                            pages_processed=pages_delta,
+                            operation="cloud_ocr",
+                            note=(
+                                f"{filename} (+{pages_delta} sayfa, {dpi} DPI Gri-JPEG, "
+                                f"{model_name}, 24-kanal kayar pencere)"
+                            ),
+                        )
+                    except Exception:
+                        pass
 
-                        for fut in done_futs:
-                            p_no = fut_to_pno[fut]
-                            try:
-                                res_p = fut.result(timeout=OCR_FUTURE_TIMEOUT_SEC)
-                                md_txt = res_p["markdown"]
-                                p_t = int(res_p["prompt_tokens"])
-                                c_t = int(res_p["candidates_tokens"])
-                                th_t = int(res_p["thoughts_tokens"])
+            ckpt_pool.submit(_writer)
 
-                                chunk_in_tok += p_t
-                                chunk_cand_tok += c_t
-                                chunk_thought_tok += th_t
-                                total_in_tokens += p_t
-                                total_candidates_tokens += c_t
-                                total_thoughts_tokens += th_t
-                                p_cost = calculate_gemini_cost_usd(p_t, c_t, th_t)
-                                running_cost = round(running_cost + p_cost, 6)
+        # ── KESİNTİSİZ KAYAR PENCERE (24 WORKER · MAX 32 AKTİF SAYFA) ──
+        work_queue: collections.deque[Tuple[int, int]] = collections.deque(
+            (p_no, 0) for p_no in pending_pages
+        )
+        in_flight: Dict[
+            concurrent.futures.Future[Dict[str, Any]], Tuple[int, int, float]
+        ] = {}
 
-                                # Boş döndüyse ve yeniden deneme hakkı varsa tekrar dene
-                                if not md_txt and attempt_idx < OCR_MAX_PAGE_RETRIES:
-                                    retry_next_round.append(p_no)
-                                    continue
+        pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            if pending_pages
+            else None
+        )
+        try:
+            def _feed_sliding_window() -> None:
+                nonlocal stopped_due_to_quota
+                if pool is None:
+                    return
+                while work_queue and len(in_flight) < window_limit:
+                    if (initial_remaining - running_cost) < lock_threshold:
+                        stopped_due_to_quota = True
+                        work_queue.clear()
+                        break
+                    next_pno, att_idx = work_queue.popleft()
+                    # Ana thread'de 150 DPI Gri-JPEG üret (MuPDF C-thread çakışması %0)
+                    jpeg_data = self._render_page_grayscale_jpeg(
+                        fitz_doc[next_pno - 1], dpi=dpi, jpg_quality=OCR_JPEG_QUALITY
+                    )
+                    fut_box: List[Any] = []
+                    fut = pool.submit(
+                        _single_page_api_worker,
+                        next_pno,
+                        jpeg_data,
+                        att_idx,
+                        fut_box,
+                    )
+                    fut_box.append(fut)
+                    in_flight[fut] = (next_pno, att_idx, time.perf_counter())
 
-                                completed_pages_map[p_no] = {
-                                    "markdown": md_txt,
-                                    "timed_out": False,
-                                }
-                                recent_api_latencies.append(float(res_p["api_latency_sec"]))
-                                total_jpeg_bytes += int(res_p["jpeg_bytes_len"])
-                                fresh_done_count += 1
-                                chunk_completed_count += 1
-                                _emit_live_progress(p_no, p_cost)
-                            except Exception as exc:
-                                err_l = str(exc).lower()
-                                is_auth_err = any(
-                                    tok in err_l
-                                    for tok in (
-                                        "api_key_invalid",
-                                        "invalid api key",
-                                        "permission_denied",
-                                        "401",
-                                        "403",
-                                    )
-                                )
-                                if is_auth_err:
-                                    raise
-                                retry_next_round.append(p_no)
+            _feed_sliding_window()
 
-                        # Başlamış ama 50 saniyeyi aşmış (asılı kalmış) görevleri KESİN TIMEOUT ile düşür!
-                        now_t = time.perf_counter()
-                        timed_out_futs: List[concurrent.futures.Future[Dict[str, Any]]] = []
-                        with tracker_lock:
-                            for r_fut in list(remaining_futs):
-                                r_pno = fut_to_pno[r_fut]
-                                st_time = started_tracker.get(r_pno)
-                                if st_time is not None and (now_t - st_time) > OCR_FUTURE_TIMEOUT_SEC:
-                                    timed_out_futs.append(r_fut)
-                                elif st_time is None and (now_t - round_born_at) > (OCR_FUTURE_TIMEOUT_SEC * 2):
-                                    timed_out_futs.append(r_fut)
-
-                        for t_fut in timed_out_futs:
-                            remaining_futs.discard(t_fut)
-                            t_fut.cancel()
-                            t_pno = fut_to_pno[t_fut]
-                            retry_next_round.append(t_pno)
-                finally:
-                    # KRİTİK: `wait=False` ile kapat ki asılı kalmış tek bir soket asla ana döngüyü kilitlemesin!
-                    pool.shutdown(wait=False, cancel_futures=True)
-
-                pages_to_attempt = retry_next_round
-
-            # 2 yeniden denemeden sonra hâlâ yanıt vermeyen sayfa kaldıysa kitabı durdurma, not düşüp devam et!
-            for failed_pno in pages_to_attempt:
-                timeout_pages_count += 1
-                fresh_done_count += 1
-                completed_pages_map[failed_pno] = {
-                    "markdown": f"[Sayfa {failed_pno} OCR zaman aşımı - tekrar denenecek]",
-                    "timed_out": True,
-                }
-                _emit_live_progress(failed_pno, 0.0)
-
-            # Bellek temizliği: bu 10 sayfanın JPEG baytlarını RAM'den hemen serbest bırak
-            chunk_jpegs.clear()
-
-            # ADIM C: HER 10 SAYFALIK PAKET BİTTİĞİNDE GEÇİCİ DİSKE (CHECKPOINT) VE KOTAYA KAYDET!
-            self._save_ocr_checkpoint_atomic(
-                ckpt_json_path=ckpt_json_path,
-                partial_md_path=partial_md_path,
-                filename=filename,
-                sha_short=sha_short,
-                dpi=dpi,
-                pages_dict=completed_pages_map,
-            )
-            if (chunk_in_tok + chunk_cand_tok + chunk_thought_tok) > 0:
-                self.quota_guard.record_usage(
-                    usage_metadata={
-                        "prompt_token_count": chunk_in_tok,
-                        "candidates_token_count": chunk_cand_tok,
-                        "thoughts_token_count": chunk_thought_tok,
-                    },
-                    pages_processed=chunk_completed_count,
-                    operation="cloud_ocr",
-                    note=(
-                        f"{filename} paket s.{chunk_nums[0]}-{chunk_nums[-1]} "
-                        f"({dpi} DPI Gri-JPEG, {active_model_box[0]}, 0-thinking)"
-                    ),
+            while in_flight:
+                done_futs, _ = concurrent.futures.wait(
+                    list(in_flight.keys()),
+                    timeout=0.5,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
                 )
 
-        # KRİTİK: Tüm sayfaları orijinal sayfa numarasına göre kesin sırala (`sorted`)!
+                for fut in done_futs:
+                    meta_item = in_flight.pop(fut, None)
+                    if meta_item is None:
+                        continue
+                    p_no, att_idx, _ = meta_item
+                    with tracker_lock:
+                        started_tracker.pop(fut, None)
+
+                    try:
+                        res_p = fut.result(timeout=1.0)
+                        md_txt = res_p["markdown"]
+                        p_t = int(res_p["prompt_tokens"])
+                        c_t = int(res_p["candidates_tokens"])
+                        th_t = int(res_p["thoughts_tokens"])
+
+                        total_in_tokens += p_t
+                        total_candidates_tokens += c_t
+                        total_thoughts_tokens += th_t
+                        unflushed_in_tok += p_t
+                        unflushed_cand_tok += c_t
+                        unflushed_thought_tok += th_t
+                        p_cost = calculate_gemini_cost_usd(p_t, c_t, th_t)
+                        running_cost = round(running_cost + p_cost, 6)
+
+                        if not md_txt and att_idx < OCR_MAX_PAGE_RETRIES:
+                            work_queue.append((p_no, att_idx + 1))
+                            continue
+
+                        completed_pages_map[p_no] = {
+                            "markdown": md_txt,
+                            "timed_out": False,
+                        }
+                        recent_api_latencies.append(float(res_p["api_latency_sec"]))
+                        total_jpeg_bytes += int(res_p["jpeg_bytes_len"])
+                        fresh_done_count += 1
+                        unflushed_pages_cnt += 1
+                        _emit_live_progress(p_no, p_cost)
+
+                        # Her 20 sayfada bir arka planda checkpoint + kota kaydı
+                        if (fresh_done_count - last_ckpt_done_count) >= ckpt_every:
+                            last_ckpt_done_count = fresh_done_count
+                            _schedule_bg_checkpoint(
+                                pages_snapshot=dict(completed_pages_map),
+                                in_tok_delta=unflushed_in_tok,
+                                cand_tok_delta=unflushed_cand_tok,
+                                thought_tok_delta=unflushed_thought_tok,
+                                pages_delta=unflushed_pages_cnt,
+                                model_name=active_model_box[0],
+                            )
+                            unflushed_in_tok = 0
+                            unflushed_cand_tok = 0
+                            unflushed_thought_tok = 0
+                            unflushed_pages_cnt = 0
+
+                    except Exception as exc:
+                        err_l = str(exc).lower()
+                        is_auth_err = any(
+                            tok in err_l
+                            for tok in (
+                                "api_key_invalid",
+                                "invalid api key",
+                                "permission_denied",
+                                "401",
+                                "403",
+                            )
+                        )
+                        if is_auth_err:
+                            work_queue.clear()
+                            for r_f in list(in_flight.keys()):
+                                r_f.cancel()
+                            in_flight.clear()
+                            raise
+
+                        if att_idx < OCR_MAX_PAGE_RETRIES:
+                            work_queue.append((p_no, att_idx + 1))
+                        else:
+                            timeout_pages_count += 1
+                            fresh_done_count += 1
+                            completed_pages_map[p_no] = {
+                                "markdown": f"[Sayfa {p_no} OCR zaman aşımı - tekrar denenecek]",
+                                "timed_out": True,
+                            }
+                            _emit_live_progress(p_no, 0.0)
+
+                # Asılı kalmış (55 sn üstü) aktif görevleri düşür ve yeniden kuyruğa al
+                now_t = time.perf_counter()
+                expired_futs: List[concurrent.futures.Future[Dict[str, Any]]] = []
+                with tracker_lock:
+                    for r_fut, (_, _, sub_ts) in list(in_flight.items()):
+                        st_ts = started_tracker.get(r_fut)
+                        if st_ts is not None and (now_t - st_ts) > OCR_FUTURE_TIMEOUT_SEC:
+                            expired_futs.append(r_fut)
+                        elif st_ts is None and (now_t - sub_ts) > (OCR_FUTURE_TIMEOUT_SEC * 3):
+                            expired_futs.append(r_fut)
+
+                for t_fut in expired_futs:
+                    t_meta = in_flight.pop(t_fut, None)
+                    with tracker_lock:
+                        started_tracker.pop(t_fut, None)
+                    t_fut.cancel()
+                    if t_meta is not None:
+                        t_pno, t_att, _ = t_meta
+                        if t_att < OCR_MAX_PAGE_RETRIES:
+                            work_queue.append((t_pno, t_att + 1))
+                        else:
+                            timeout_pages_count += 1
+                            fresh_done_count += 1
+                            completed_pages_map[t_pno] = {
+                                "markdown": f"[Sayfa {t_pno} OCR zaman aşımı - tekrar denenecek]",
+                                "timed_out": True,
+                            }
+                            _emit_live_progress(t_pno, 0.0)
+
+                # Biten her sayfanın yerine anında sıradaki 150 DPI sayfayı havuza besle!
+                _feed_sliding_window()
+
+        finally:
+            fitz_doc.close()
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+            # Kalan son sayfa/token bakiyesini arka plan yazıcısına gönder ve tamamlanmasını bekle
+            if unflushed_pages_cnt > 0 or (
+                unflushed_in_tok + unflushed_cand_tok + unflushed_thought_tok
+            ) > 0 or timeout_pages_count > 0 or stopped_due_to_quota:
+                _schedule_bg_checkpoint(
+                    pages_snapshot=dict(completed_pages_map),
+                    in_tok_delta=unflushed_in_tok,
+                    cand_tok_delta=unflushed_cand_tok,
+                    thought_tok_delta=unflushed_thought_tok,
+                    pages_delta=unflushed_pages_cnt,
+                    model_name=active_model_box[0],
+                )
+            ckpt_pool.shutdown(wait=True)
+
+        # Tüm sayfaları orijinal sayfa numarasına göre kesin sırala
         pages = [
             {
                 "page_number": p_no,
@@ -2120,8 +2178,6 @@ class SmartConverter:
             if p_no in completed_pages_map
         ]
 
-        # Tüm sayfalar zaman aşımı olmadan eksiksiz tamamlandıysa geçici checkpoint'i temizle;
-        # zaman aşımı olan sayfa varsa veya kota durdurduysa bir sonraki çalıştırmada kaldığı yerden tamamlaması için koru!
         if (
             use_checkpoint
             and not stopped_due_to_quota
@@ -2139,8 +2195,8 @@ class SmartConverter:
         return {
             "pages": pages,
             "method": (
-                f"{active_model_box[0]} Akıllı Paket OCR "
-                f"({dpi} DPI Gri-JPEG, {workers} Kanal, Paket={batch_len}, 0-Thinking)"
+                f"{active_model_box[0]} Tier-1 Kayar Pencere OCR "
+                f"({dpi} DPI Gri-JPEG, {workers} Kanal, Pencere={window_limit}, 0-Thinking)"
             ),
             "is_cloud_ocr": True,
             "total_cost_usd": total_cost,

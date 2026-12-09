@@ -1175,7 +1175,7 @@ def _render_tab_batch_convert(
                         f"<div style='padding-top:0.2rem;font-size:0.88rem;color:#1B365D;'>"
                         f"<strong>Seçili Yükleme Kuyruğu:</strong> {len(uploaded_list)} dosya &nbsp;|&nbsp; "
                         f"<span style='color:#64748B;'>{ext_badges}</span><br>"
-                        f"<span style='font-size:0.78rem;color:#64748B;'>Her kitap doğrudan kendi Hicrî asır klasörüne tek bir standart <code>Kitap_Adi.md</code> dosyası olarak kaydedilir.</span></div>",
+                        f"<span style='font-size:0.78rem;color:#64748B;'>Her kitap 4 katmanlı arşiv yapısıyla (<code>Asır / Müellif / Kitap / المجلد 01.md</code>) kaydedilir.</span></div>",
                         unsafe_allow_html=True,
                     )
                 else:
@@ -1479,7 +1479,7 @@ def _render_single_pdf_panel(
         pc1, pc2, pc3 = st.columns([2.2, 1.1, 1.1])
         mode_opts = [
             "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
-            "☁️ Gemini 2.5 Flash Akıllı Paket OCR (180 DPI Gri-JPEG · 8 Kanal · 0-Thinking)",
+            "☁️ Gemini 2.5 Flash Tier-1 Tam Hız OCR (150 DPI Gri-JPEG · 24 Kanal Kayar Pencere · 0-Thinking)",
         ]
         with pc1:
             chosen_engine = st.radio(
@@ -1575,7 +1575,7 @@ def _render_single_pdf_panel(
                         conversion_method=result["method"],
                     )
                     st.success(
-                        f"✓ Arşivlendi: `{arch_res['century_folder_name']} / {arch_res['md_filename']}`"
+                        f"✓ Arşivlendi: `{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}`"
                     )
             else:
                 if not quota_guard.is_quota_available():
@@ -1589,12 +1589,12 @@ def _render_single_pdf_panel(
 
                 ocr_prog = st.progress(
                     0.0,
-                    text=f"⚡ Akıllı Paket OCR (8 Kanal · Paket=10 · 180 DPI Gri-JPEG · 0-Thinking): 0 / {sel_pages} sayfa...",
+                    text=f"⚡ Tier-1 Tam Hız OCR (24 Kanal · Kayar Pencere=32 · 150 DPI Gri-JPEG · 0-Thinking): 0 / {sel_pages} sayfa...",
                 )
                 diag_slot = st.empty()
                 diag_slot.markdown(
                     "<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
-                    "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Son 16 sayfa ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme (Rate Limit): 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 10 sayfada kayıt)"
+                    "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme: 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 20 sayfada arka plan kayıt)"
                     "</div>",
                     unsafe_allow_html=True,
                 )
@@ -1613,7 +1613,7 @@ def _render_single_pdf_panel(
                     ocr_prog.progress(
                         min(1.0, done_i / max(1, tot_s)),
                         text=(
-                            f"⚡ Akıllı Paket OCR (8 Kanal · Paket=10): {done_i} / {tot_s} sayfa tamamlandı "
+                            f"⚡ Tier-1 Tam Hız OCR (24 Kanal · Pencere=32): {done_i} / {tot_s} sayfa tamamlandı "
                             f"(Son: s.{p_no}{ckpt_note} · Görsel: ~{avg_kb:.0f} KB · Bu oturum: ${run_cost:.4f})"
                         ),
                     )
@@ -1621,12 +1621,12 @@ def _render_single_pdf_panel(
                     to_note = (
                         f" &nbsp;|&nbsp; <span style='color:#B45309;'>Zaman aşımı atlanan: <b>{to_cnt}</b></span>"
                         if to_cnt > 0
-                        else " &nbsp;|&nbsp; 💾 Her 10 sayfada diske kaydediliyor"
+                        else " &nbsp;|&nbsp; 💾 Her 20 sayfada arka planda kaydediliyor"
                     )
                     diag_slot.markdown(
                         f"<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
                         f"⚡ Hız: <b>{rate_p:.1f} sayfa/sn</b> &nbsp;|&nbsp; "
-                        f"Son 16 sayfa ort. API yanıtı: <b>{avg_lat:.2f} sn</b> &nbsp;|&nbsp; "
+                        f"Ort. API yanıtı: <b>{avg_lat:.2f} sn</b> &nbsp;|&nbsp; "
                         f"<span style='color:{rl_color};'>429 Bekleme (Rate Limit): <b>{rl_429} kez</b></span>"
                         f"{to_note}</div>",
                         unsafe_allow_html=True,
@@ -1637,8 +1637,9 @@ def _render_single_pdf_panel(
                     start_page=start_page,
                     end_page=end_page,
                     filename=filename,
-                    max_workers=8,
-                    chunk_size=10,
+                    max_workers=24,
+                    chunk_size=20,
+                    max_in_flight=32,
                     use_checkpoint=use_ckpt,
                     progress_callback=_on_ocr_page,
                 )
@@ -1674,7 +1675,7 @@ def _render_single_pdf_panel(
                         1.0,
                         text=(
                             f"✅ {len(result['pages'])} sayfa sıralı birleştirildi ve arşivlendi: "
-                            f"{arch_res['century_folder_name']} / {arch_res['md_filename']}"
+                            f"{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}"
                         ),
                     )
 
@@ -1723,6 +1724,8 @@ def _render_catalog_book_card(
     vh = book.get("vefat_hicri", "?")
     vm = book.get("vefat_miladi", "?")
     c_folder = book.get("asir_klasoru", UNKNOWN_CENTURY_FOLDER)
+    m_folder = (book.get("muellif_klasoru") or "").strip()
+    b_folder = (book.get("kitap_klasoru") or "").strip()
     cilt_no = int(vol.get("cilt_no", 1) or 1)
     cilt_ar = (
         vol.get("cilt_adi_arapca") or ""
@@ -1732,9 +1735,12 @@ def _render_catalog_book_card(
     md_filename = (
         vol.get("dosya_adi")
         or vol.get("tam_dosya_adi")
-        or f"{tr_title}.md"
+        or f"المجلد {cilt_no:02d}.md"
     )
     md_id = vol.get("dosya_id") or vol.get("tam_dosya_id") or ""
+    archive_rel_path = vol.get("goreli_yol") or "/".join(
+        part for part in (c_folder, m_folder, b_folder, md_filename) if part
+    )
 
     vol_tag = f" · {cilt_no}. Cilt ({html.escape(cilt_ar)})" if cilt_no > 1 else ""
     death_str = (
@@ -1757,7 +1763,7 @@ def _render_catalog_book_card(
                         <div class="ilmi-book-tr-title">{html.escape(tr_title)}{vol_tag}</div>
                         <div class="ilmi-book-meta">
                             ✍️ {html.escape(muellif)} ({death_str}) &nbsp;•&nbsp; 📄 {html.escape(str(sayfa_sayisi))} sayfa<br>
-                            <code style="font-size:0.74rem;color:#475569;">{html.escape(c_folder)}/{html.escape(md_filename)}</code>
+                            <code style="font-size:0.74rem;color:#475569;">{html.escape(archive_rel_path)}</code>
                         </div>
                     </div>
                     <div style="text-align:right;flex:1;min-width:200px;">
@@ -1931,8 +1937,16 @@ def _render_tab_library_catalog(
                     "Müellif": b.get("muellif", "-"),
                     "Vefat (H)": b.get("vefat_hicri", "-"),
                     "Asır": _human_century_label(b.get("asir_klasoru", "")),
-                    "Markdown Dosyası": v.get("dosya_adi")
-                    or v.get("tam_dosya_adi", "-"),
+                    "Markdown Dosyası": v.get("goreli_yol")
+                    or "/".join(
+                        part
+                        for part in (
+                            b.get("muellif_klasoru", ""),
+                            b.get("kitap_klasoru", ""),
+                            v.get("dosya_adi") or v.get("tam_dosya_adi", "-"),
+                        )
+                        if part
+                    ),
                 }
             )
         st.dataframe(table_rows, use_container_width=True, hide_index=True)
@@ -2181,7 +2195,7 @@ def _render_tab_mukabele(
 
         preview = archiver.preview_target_folders(edited_meta)
         st.caption(
-            f"📁 Hedef Konum: `{preview['century_folder_name']} / {preview['md_filename']}`"
+            f"📁 Hedef Konum (4 Katman): `{preview.get('relative_path') or (preview['century_folder_name'] + ' / ' + preview['md_filename'])}`"
         )
 
         if st.button(
@@ -2214,10 +2228,11 @@ def _render_tab_mukabele(
             md_fname = vol_entry.get("dosya_adi") or vol_entry.get(
                 "tam_dosya_adi", "Kitap.md"
             )
+            saved_rel = last_res.get("relative_path") or f"{last_res['century_folder_name']} / {md_fname}"
             st.markdown(
                 f"<div class='ilmi-conn-active' style='margin-top:0.65rem;'>"
                 f"<strong style='color:#065F46;'>✓ Arşiv Kaydı Tamamlandı:</strong> "
-                f"<code>{html.escape(last_res['century_folder_name'])} / {html.escape(md_fname)}</code></div>",
+                f"<code>{html.escape(saved_rel)}</code></div>",
                 unsafe_allow_html=True,
             )
             st.download_button(

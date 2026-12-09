@@ -457,26 +457,57 @@ def build_century_folder_name(hicri_asir: int, miladi_yy: int) -> str:
     return f"{h:02d}_Hicri_{h}_Asir (Miladi_{m}_YY)"
 
 
-def build_book_folder_name(metadata: Dict[str, Any]) -> str:
-    """Standart: `{kitap_adi_arapca} - {kitap_adi_turkce} - {muellif} (v. {vefat_hicri} H - {vefat_miladi} M)`."""
-    title_prefix = build_bilingual_title_prefix(metadata)
-    muellif = (metadata.get("muellif") or "Müellifi Belirsiz").strip()
-    vh = str(metadata.get("vefat_hicri") or "").strip()
-    vm = str(metadata.get("vefat_miladi") or "").strip()
-
-    unknown_tokens = {"", "?", "-", "Bilinmiyor", "Belirsiz", "0"}
-    vh_known = vh not in unknown_tokens
-    vm_known = vm not in unknown_tokens
-
-    if vh_known and vm_known:
-        raw = f"{title_prefix} - {muellif} (v. {vh} H - {vm} M)"
-    elif vh_known:
-        raw = f"{title_prefix} - {muellif} (v. {vh} H)"
-    elif vm_known:
-        raw = f"{title_prefix} - {muellif} (v. {vm} M)"
+def build_author_folder_name(metadata: Dict[str, Any]) -> str:
+    """2. Katman (Müellif Klasörü): Arapça müellif adı + vefat yılı, örn. `زين الدين ابن نجيم (ت 970 هـ)`."""
+    raw_muellif = (metadata.get("muellif") or "").strip()
+    unknown_authors = {"", "-", "?", "Müellifi Belirsiz", "Bilinmeyen Müellif", "Belirsiz"}
+    if raw_muellif in unknown_authors:
+        base_author = "مؤلف غير معروف"
     else:
-        raw = f"{title_prefix} - {muellif}"
-    return sanitize_filename(raw, max_length=175)
+        # Varsa parantez içindeki mükerrer vefat kaydını temizle
+        base_author = re.sub(
+            r"\(\s*(?:المتوفى|المتوفي|متوفیٰ?|وفاته|وفات|ت|v\.|ö\.)[^)]*\)",
+            "",
+            raw_muellif,
+            flags=re.IGNORECASE,
+        ).strip(" -،,۔") or raw_muellif
+
+    vh = str(metadata.get("vefat_hicri") or "").strip().translate(_EASTERN_DIGITS_MAP)
+    vm = str(metadata.get("vefat_miladi") or "").strip().translate(_EASTERN_DIGITS_MAP)
+    unknown_years = {"", "?", "-", "Bilinmiyor", "Belirsiz", "0"}
+    vh_digits = re.search(r"(\d{1,4})", vh) if vh not in unknown_years else None
+    vm_digits = re.search(r"(\d{1,4})", vm) if vm not in unknown_years else None
+
+    if vh_digits:
+        folder_raw = f"{base_author} (ت {vh_digits.group(1)} هـ)"
+    elif vm_digits:
+        folder_raw = f"{base_author} (ت {vm_digits.group(1)} م)"
+    else:
+        folder_raw = base_author
+    return sanitize_filename(folder_raw, max_length=150)
+
+
+def build_arabic_book_folder_name(metadata: Dict[str, Any]) -> str:
+    """3. Katman (Kitap Klasörü): Saf Arapça (veya Urduca) eser adı, örn. `الأشباه والنظائر`."""
+    ar = (metadata.get("kitap_adi_arapca") or "").strip()
+    if ar and " - " in ar:
+        parts = [p.strip() for p in ar.split(" - ") if p.strip()]
+        if len(parts) >= 2 and _ARABIC_CHARS_RE.search(parts[0]) and not _ARABIC_CHARS_RE.search(parts[1]):
+            ar = parts[0]
+    if not ar:
+        fallback = (metadata.get("kitap_adi") or metadata.get("kitap_adi_turkce") or "").strip()
+        if " - " in fallback:
+            first_part = fallback.split(" - ", 1)[0].strip()
+            if _ARABIC_CHARS_RE.search(first_part):
+                ar = first_part
+        if not ar:
+            ar = fallback or "كتاب بدون عنوان"
+    return sanitize_filename(ar, max_length=150)
+
+
+def build_book_folder_name(metadata: Dict[str, Any]) -> str:
+    """Saf Arapça kitap klasörü adını döndürür (3. Katman uyumluluğu)."""
+    return build_arabic_book_folder_name(metadata)
 
 
 def transliterate_arabic_to_turkish(arabic_title: str) -> str:
@@ -1094,12 +1125,29 @@ class CenturyArchiver:
 
         return best_book
 
+    def _resolve_centuries_from_meta(self, metadata: Dict[str, Any]) -> Tuple[int, int]:
+        """Müellif Hicrî vefat yılından Hicrî asır ve Miladî yüzyılı kesin olarak doğrular."""
+        hicri_asir = max(0, int(metadata.get("hicri_asir", 0) or 0))
+        miladi_yy = max(0, int(metadata.get("miladi_yy", 0) or 0))
+        vh_raw = str(metadata.get("vefat_hicri") or "").strip().translate(_EASTERN_DIGITS_MAP)
+        m_yr = re.search(r"(\d{1,4})", vh_raw)
+        if m_yr:
+            yr_val = int(m_yr.group(1))
+            if 1 <= yr_val <= 1600:
+                calc_h, _, calc_m_yy = compute_hijri_and_miladi_centuries(yr_val)
+                if hicri_asir <= 0:
+                    hicri_asir = calc_h
+                if miladi_yy <= 0:
+                    miladi_yy = calc_m_yy
+        return hicri_asir, miladi_yy
+
     def preview_target_folders(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
-        """Kaydetmeden önce hedef Hicrî asır klasörünü ve tekil `.md` dosya adını önizletir."""
+        """Kaydetmeden önce 4 katmanlı hedef yolu (`Asır -> Müellif -> Kitap -> المجلد 01.md`) önizletir."""
         index_data = self.storage.read_json(ARCHIVE_INDEX_FILENAME)
         existing_book = self.find_existing_book_record(index_data, metadata)
+        hicri_asir, miladi_yy = self._resolve_centuries_from_meta(metadata)
 
-        if existing_book:
+        if existing_book and existing_book.get("muellif_klasoru") and existing_book.get("kitap_klasoru"):
             merged_meta = {
                 **metadata,
                 "kitap_adi_arapca": existing_book.get(
@@ -1111,26 +1159,36 @@ class CenturyArchiver:
                 "cok_ciltli": True,
             }
             out_names = build_output_names(merged_meta)
+            c_name = existing_book.get("asir_klasoru") or build_century_folder_name(hicri_asir, miladi_yy)
+            m_name = existing_book.get("muellif_klasoru")
+            b_name = existing_book.get("kitap_klasoru")
+            rel_path = f"{c_name}/{m_name}/{b_name}/{out_names['md_filename']}"
             return {
                 "reusing_existing_book": True,
-                "century_folder_name": existing_book.get("asir_klasoru"),
+                "century_folder_name": c_name,
+                "author_folder_name": m_name,
+                "book_folder_name": b_name,
                 "md_filename": out_names["md_filename"],
                 "tam_filename": out_names["md_filename"],
+                "relative_path": rel_path,
                 "existing_volumes": [
                     v.get("cilt_no") for v in existing_book.get("ciltler", [])
                 ],
             }
 
-        century_name = build_century_folder_name(
-            int(metadata.get("hicri_asir", 0) or 0),
-            int(metadata.get("miladi_yy", 0) or 0),
-        )
+        century_name = build_century_folder_name(hicri_asir, miladi_yy)
+        author_name = build_author_folder_name(metadata)
+        book_name = build_arabic_book_folder_name(metadata)
         out_names = build_output_names(metadata)
+        rel_path = f"{century_name}/{author_name}/{book_name}/{out_names['md_filename']}"
         return {
             "reusing_existing_book": False,
             "century_folder_name": century_name,
+            "author_folder_name": author_name,
+            "book_folder_name": book_name,
             "md_filename": out_names["md_filename"],
             "tam_filename": out_names["md_filename"],
+            "relative_path": rel_path,
             "existing_volumes": [],
         }
 
@@ -1146,8 +1204,11 @@ class CenturyArchiver:
         force_separate_book: bool = False,
         century_folder_cache: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Kitabı/cildi tek ve düz bir `.md` dosyası (`Kitap_Adi.md`) olarak doğrudan ilgili
-        Hicrî asır klasörünün içine yazar (`LLM_Bolumleri` veya `_TAM.md` oluşturmaz).
+        """4 Katmanlı Arşiv Mimarisi ile hem yerel diske hem Google Drive'a kaydeder:
+        1. Katman: Asır Klasörü (müellif vefat yılına göre, örn. `10_Hicri_10_Asir (Miladi_16_YY)`)
+        2. Katman: Müellif Klasörü (Arapça + vefat yılı, örn. `زين الدين ابن نجيم (ت 970 هـ)`)
+        3. Katman: Kitap Klasörü (Saf Arapça, örn. `الأشباه والنظائر`)
+        4. Katman: Cilt Markdown Dosyası (`المجلد 01.md`, `المجلد 02.md`...)
         """
         index_data = (
             index_data_in_memory
@@ -1161,8 +1222,7 @@ class CenturyArchiver:
         cilt_ar = (
             metadata.get("cilt_adi_arapca") or ""
         ).strip() or default_arabic_volume_name(cilt_no)
-        hicri_asir = max(0, int(metadata.get("hicri_asir", 0) or 0))
-        miladi_yy = max(0, int(metadata.get("miladi_yy", 0) or 0))
+        hicri_asir, miladi_yy = self._resolve_centuries_from_meta(metadata)
 
         kitap_ar = (metadata.get("kitap_adi_arapca") or "").strip()
         kitap_tr = (
@@ -1177,7 +1237,7 @@ class CenturyArchiver:
             else self.find_existing_book_record(index_data, metadata)
         )
 
-        # Aynı isimli tek-ciltlik farklı bir eser varsa çakışmayı önlemek için ayrı kayıt tut
+        # Aynı isimli tek-ciltlik farklı bir eser varsa üzerine yazmamak için ayrı kitap klasörü aç
         if existing_book and not metadata.get("cok_ciltli") and cilt_no == 1:
             existing_cilt_nums = {
                 int(c.get("cilt_no", 1) or 1) for c in existing_book.get("ciltler", [])
@@ -1189,7 +1249,7 @@ class CenturyArchiver:
                 if sha256 not in existing_shas:
                     existing_book = None
 
-        if existing_book:
+        if existing_book and existing_book.get("muellif_klasoru") and existing_book.get("kitap_klasoru"):
             century_folder_name = existing_book.get(
                 "asir_klasoru"
             ) or build_century_folder_name(hicri_asir, miladi_yy)
@@ -1211,6 +1271,8 @@ class CenturyArchiver:
                 "cilt_adi_arapca": cilt_ar,
                 "cok_ciltli": True,
             }
+            author_folder_name = existing_book["muellif_klasoru"]
+            book_folder_name = existing_book["kitap_klasoru"]
         else:
             effective_meta = {
                 **metadata,
@@ -1225,16 +1287,45 @@ class CenturyArchiver:
                 "cilt_adi_arapca": cilt_ar,
             }
             century_folder_name = build_century_folder_name(hicri_asir, miladi_yy)
+            author_folder_name = build_author_folder_name(effective_meta)
+            book_folder_name = build_arabic_book_folder_name(effective_meta)
 
-        if century_folder_cache is not None and century_folder_name in century_folder_cache:
-            century_folder_id = century_folder_cache[century_folder_name]
-        else:
-            century_folder_id = self.storage.get_or_create_folder(
-                century_folder_name, self.storage.root_id
-            )
+            # Aynı asır ve müellif altında farklı bir müstakil eserin birebir aynı kitap klasörü varsa çakışmayı önle
+            used_book_paths = {
+                (
+                    b.get("asir_klasoru"),
+                    b.get("muellif_klasoru"),
+                    b.get("kitap_klasoru"),
+                )
+                for b in index_data["kitaplar"]
+            }
+            if (century_folder_name, author_folder_name, book_folder_name) in used_book_paths:
+                book_folder_name = sanitize_filename(
+                    f"{book_folder_name} [{sha256[:6]}]", max_length=155
+                )
+
+        def _cached_subfolder(folder_name: str, parent_id: str, rel_key: str) -> str:
+            if century_folder_cache is not None and rel_key in century_folder_cache:
+                return century_folder_cache[rel_key]
+            fid = self.storage.get_or_create_folder(folder_name, parent_id)
             if century_folder_cache is not None:
-                century_folder_cache[century_folder_name] = century_folder_id
+                century_folder_cache[rel_key] = fid
+            return fid
 
+        # 1. Katman -> 2. Katman -> 3. Katman klasörlerini oluştur/getir
+        century_folder_id = _cached_subfolder(
+            century_folder_name, self.storage.root_id, century_folder_name
+        )
+        author_rel_key = f"{century_folder_name}/{author_folder_name}"
+        author_folder_id = _cached_subfolder(
+            author_folder_name, century_folder_id, author_rel_key
+        )
+        book_rel_key = f"{author_rel_key}/{book_folder_name}"
+        book_folder_id = _cached_subfolder(
+            book_folder_name, author_folder_id, book_rel_key
+        )
+
+        # 4. Katman: `المجلد 01.md`
         formatted = build_all_outputs(
             pages=pages,
             metadata=effective_meta,
@@ -1242,37 +1333,15 @@ class CenturyArchiver:
         )
         target_md_name = formatted["md_filename"]
 
-        # Aynı asır klasöründe farklı bir kitaba ait birebir aynı `.md` dosya adı varsa üzerine yazmamak için müellif/kod ekle
-        if not existing_book:
-            used_md_in_century = {
-                (v.get("dosya_adi") or v.get("tam_dosya_adi"))
-                for b in index_data["kitaplar"]
-                if b.get("asir_klasoru") == century_folder_name and not b.get("kitap_klasoru")
-                for v in b.get("ciltler", [])
-            }
-            if target_md_name in used_md_in_century:
-                stem = target_md_name[:-3] if target_md_name.lower().endswith(".md") else target_md_name
-                muellif_short = (effective_meta.get("muellif") or "").strip()
-                if muellif_short and muellif_short != "Müellifi Belirsiz":
-                    cand_name = sanitize_filename(f"{stem} - {muellif_short[:40]}.md", max_length=180)
-                else:
-                    cand_name = sanitize_filename(f"{stem} [{sha256[:6]}].md", max_length=180)
-                if not cand_name.lower().endswith(".md"):
-                    cand_name += ".md"
-                if cand_name in used_md_in_century:
-                    cand_name = sanitize_filename(f"{stem[:165]} [{sha256[:6]}].md", max_length=180)
-                    if not cand_name.lower().endswith(".md"):
-                        cand_name += ".md"
-                target_md_name = cand_name
-
         md_uploaded = self.storage.upload_text_file(
             filename=target_md_name,
             content=formatted["md_content"],
-            folder_id=century_folder_id,
+            folder_id=book_folder_id,
             mime_type="text/markdown",
         )
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        relative_path = f"{century_folder_name}/{author_folder_name}/{book_folder_name}/{md_uploaded['name']}"
         volume_entry = {
             "cilt_no": cilt_no,
             "cilt_adi_arapca": cilt_ar,
@@ -1285,6 +1354,7 @@ class CenturyArchiver:
             "dosya_id": md_uploaded["id"],
             "tam_dosya_adi": md_uploaded["name"],
             "tam_dosya_id": md_uploaded["id"],
+            "goreli_yol": relative_path,
             "kayit_tarihi": now_iso,
         }
 
@@ -1294,7 +1364,10 @@ class CenturyArchiver:
             existing_book["kitap_adi"] = effective_meta["kitap_adi"]
             existing_book["asir_klasoru"] = century_folder_name
             existing_book["asir_klasoru_id"] = century_folder_id
-            existing_book["kitap_klasoru"] = ""
+            existing_book["muellif_klasoru"] = author_folder_name
+            existing_book["muellif_klasoru_id"] = author_folder_id
+            existing_book["kitap_klasoru"] = book_folder_name
+            existing_book["kitap_klasoru_id"] = book_folder_id
             existing_book["son_guncelleme"] = now_iso
 
             ciltler = [
@@ -1318,7 +1391,10 @@ class CenturyArchiver:
                 "miladi_yy": miladi_yy,
                 "asir_klasoru": century_folder_name,
                 "asir_klasoru_id": century_folder_id,
-                "kitap_klasoru": "",
+                "muellif_klasoru": author_folder_name,
+                "muellif_klasoru_id": author_folder_id,
+                "kitap_klasoru": book_folder_name,
+                "kitap_klasoru_id": book_folder_id,
                 "olusturma_tarihi": now_iso,
                 "son_guncelleme": now_iso,
                 "ciltler": [volume_entry],
@@ -1338,7 +1414,10 @@ class CenturyArchiver:
         return {
             "reused_existing_book": bool(existing_book),
             "century_folder_name": century_folder_name,
+            "author_folder_name": author_folder_name,
+            "book_folder_name": book_folder_name,
             "md_filename": md_uploaded["name"],
+            "relative_path": relative_path,
             "book_record": book_record,
             "volume_entry": volume_entry,
             "md_content": formatted["md_content"],
@@ -1414,9 +1493,13 @@ def run_batch_convert_and_archive(
 
         def _idx_key(bk: Dict[str, Any]) -> str:
             c_f = bk.get("asir_klasoru", "")
+            m_f = bk.get("muellif_klasoru", "")
+            b_f = bk.get("kitap_klasoru", "")
+            if m_f and b_f:
+                return f"{c_f}/{m_f}/{b_f}"
             vols = bk.get("ciltler", [])
             md_n = (vols[0].get("dosya_adi") or vols[0].get("tam_dosya_adi") or "") if vols else ""
-            return f"{c_f}/{md_n or bk.get('kitap_klasoru') or bk.get('kitap_adi', '')}"
+            return f"{c_f}/{b_f or md_n or bk.get('kitap_adi', '')}"
 
         merged_by_folder: Dict[str, Dict[str, Any]] = {}
         for b in drive_idx.get("kitaplar", []):
@@ -1612,7 +1695,7 @@ def run_batch_convert_and_archive(
                         "Müellif": book_meta.get("muellif", "-"),
                         "Vefat (H)": book_meta.get("vefat_hicri", "Belirsiz"),
                         "Asır Klasörü": c_folder,
-                        "Markdown Dosyası": vol_entry["dosya_adi"],
+                        "Markdown Dosyası": f"{arch_res['author_folder_name']} / {arch_res['book_folder_name']} / {vol_entry['dosya_adi']}",
                         "Durum": "✅ Arşivlendi",
                     }
                 )
@@ -1644,7 +1727,7 @@ def run_batch_convert_and_archive(
                         "Müellif": book_meta.get("muellif", "-"),
                         "Vefat (H)": book_meta.get("vefat_hicri", "Belirsiz"),
                         "Asır Klasörü": preview_info["century_folder_name"],
-                        "Markdown Dosyası": preview_info["md_filename"],
+                        "Markdown Dosyası": f"{preview_info['author_folder_name']} / {preview_info['book_folder_name']} / {preview_info['md_filename']}",
                         "Durum": f"⚠️ Mukabeleye Ayrıldı ({sus_count} şüpheli kelime)",
                     }
                 )

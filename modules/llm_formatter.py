@@ -77,26 +77,22 @@ def build_bilingual_title_prefix(metadata: Dict[str, Any]) -> str:
     return "İsimsiz Eser"
 
 
+def build_volume_markdown_filename(cilt_no: int = 1) -> str:
+    """4. Katman standart cilt dosya adını üretir: `المجلد 01.md`, `المجلد 02.md`..."""
+    n = max(1, int(cilt_no or 1))
+    return f"المجلد {n:02d}.md"
+
+
 def build_output_names(metadata: Dict[str, Any]) -> Dict[str, str]:
-    """Asır klasörüne doğrudan kaydedilecek temiz tekil `Kitap_Adi.md` dosya adını üretir
-    (`_TAM.md` takısı veya `LLM_Bolumleri` klasörü üretmez).
+    """4 katmanlı arşiv yapısının (`Asır -> Müellif -> Kitap -> المجلد 01.md`) en alt
+    katmanı olan standart `المجلد 01.md` dosya adını üretir.
     """
     cilt_no = max(1, int(metadata.get("cilt_no", 1) or 1))
-    is_multi_vol = bool(metadata.get("cok_ciltli")) or cilt_no > 1
     cilt_ar = (
         metadata.get("cilt_adi_arapca") or ""
     ).strip() or default_arabic_volume_name(cilt_no)
     title_prefix = build_bilingual_title_prefix(metadata)
-
-    if is_multi_vol:
-        raw_md = f"{title_prefix} - {cilt_no}. Cilt ({cilt_ar}).md"
-    else:
-        safe_prefix = sanitize_filename(title_prefix, max_length=172)
-        raw_md = f"{safe_prefix}.md"
-
-    md_filename = sanitize_filename(raw_md, max_length=180)
-    if not md_filename.lower().endswith(".md"):
-        md_filename += ".md"
+    md_filename = build_volume_markdown_filename(cilt_no)
 
     return {
         "cilt_no_str": str(cilt_no),
