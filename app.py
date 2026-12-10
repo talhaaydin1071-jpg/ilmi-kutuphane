@@ -1479,7 +1479,7 @@ def _render_single_pdf_panel(
         pc1, pc2, pc3 = st.columns([2.2, 1.1, 1.1])
         mode_opts = [
             "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
-            "☁️ Gemini 2.5 Flash Tier-1 Tam Hız OCR (150 DPI Gri-JPEG · 24 Kanal Kayar Pencere · 0-Thinking)",
+            "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (150 DPI Gri-JPEG q=80 · 20 Kanal · 32'li Grup)",
         ]
         with pc1:
             chosen_engine = st.radio(
@@ -1589,12 +1589,13 @@ def _render_single_pdf_panel(
 
                 ocr_prog = st.progress(
                     0.0,
-                    text=f"⚡ Tier-1 Tam Hız OCR (24 Kanal · Kayar Pencere=32 · 150 DPI Gri-JPEG · 0-Thinking): 0 / {sel_pages} sayfa...",
+                    text=f"⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup · 150 DPI Gri-JPEG q=80): 0 / {sel_pages} sayfa...",
                 )
                 diag_slot = st.empty()
+                err_slot = st.empty()
                 diag_slot.markdown(
                     "<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
-                    "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme: 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 20 sayfada arka plan kayıt)"
+                    "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme: 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 16-32 sayfada kayıt)"
                     "</div>",
                     unsafe_allow_html=True,
                 )
@@ -1609,19 +1610,20 @@ def _render_single_pdf_panel(
                     run_cost = u_info.get("running_cost_usd", 0.0)
                     resumed_n = u_info.get("resumed_from_checkpoint", 0)
                     to_cnt = u_info.get("timeout_count", 0)
+                    live_err = (u_info.get("last_error") or "").strip()
                     ckpt_note = f" · Checkpoint'ten: {resumed_n}" if resumed_n > 0 else ""
                     ocr_prog.progress(
                         min(1.0, done_i / max(1, tot_s)),
                         text=(
-                            f"⚡ Tier-1 Tam Hız OCR (24 Kanal · Pencere=32): {done_i} / {tot_s} sayfa tamamlandı "
+                            f"⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup): {done_i} / {tot_s} sayfa "
                             f"(Son: s.{p_no}{ckpt_note} · Görsel: ~{avg_kb:.0f} KB · Bu oturum: ${run_cost:.4f})"
                         ),
                     )
                     rl_color = "#B91C1C" if rl_429 > 0 else "#065F46"
                     to_note = (
-                        f" &nbsp;|&nbsp; <span style='color:#B45309;'>Zaman aşımı atlanan: <b>{to_cnt}</b></span>"
+                        f" &nbsp;|&nbsp; <span style='color:#B45309;'>Zaman aşımı/hata: <b>{to_cnt}</b></span>"
                         if to_cnt > 0
-                        else " &nbsp;|&nbsp; 💾 Her 20 sayfada arka planda kaydediliyor"
+                        else " &nbsp;|&nbsp; 💾 Her 16-32 sayfada diske kaydediliyor"
                     )
                     diag_slot.markdown(
                         f"<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
@@ -1631,18 +1633,25 @@ def _render_single_pdf_panel(
                         f"{to_note}</div>",
                         unsafe_allow_html=True,
                     )
+                    if live_err:
+                        err_slot.warning(f"⚠️ Son OCR Uyarı / API Mesajı: {live_err}")
 
-                result = converter.convert_scanned_pdf_with_gemini(
-                    pdf_bytes=file_bytes,
-                    start_page=start_page,
-                    end_page=end_page,
-                    filename=filename,
-                    max_workers=24,
-                    chunk_size=20,
-                    max_in_flight=32,
-                    use_checkpoint=use_ckpt,
-                    progress_callback=_on_ocr_page,
-                )
+                try:
+                    result = converter.convert_scanned_pdf_with_gemini(
+                        pdf_bytes=file_bytes,
+                        start_page=start_page,
+                        end_page=end_page,
+                        filename=filename,
+                        max_workers=20,
+                        chunk_size=32,
+                        use_checkpoint=use_ckpt,
+                        progress_callback=_on_ocr_page,
+                    )
+                except Exception as ocr_exc:
+                    err_slot.warning(
+                        f"⚠️ **Gemini OCR API / Parametre Hatası:**\n\n`{ocr_exc}`"
+                    )
+                    return
 
                 if run_mukabele:
                     _store_conversion_job(
