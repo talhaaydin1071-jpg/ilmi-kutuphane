@@ -85,6 +85,7 @@ EVREN_OCR_ENDPOINT_MODELS = ("dots-ocr",)
 EVREN_DEFAULT_MODEL = "dots-ocr"
 EVREN_DEFAULT_WORKERS = 10
 EVREN_HTTP_TIMEOUT_SEC = 60.0
+EVREN_CONCURRENCY_429_WAIT_SEC = 2.0
 DUAL_GEMINI_FREE_WORKERS = 4
 KEY_COOLDOWN_SEC = 60.0
 
@@ -352,6 +353,20 @@ def classify_api_error(exc: BaseException) -> str:
     ):
         return "param"
     return "fatal"
+
+
+def is_evren_concurrency_limit_error(error: Any) -> bool:
+    """EVREN'in hesap geneli eşzamanlı istek sınırı (HTTP 429) hatasını tanır.
+
+    Bu hata anahtarın dakikalık kotasını değil, aynı anda uçuştaki istek sayısını
+    gösterir; anahtarı uzun süre soğutmaya almak yerine kısa bekleyip tekrar denemek gerekir.
+    """
+    low = str(error or "").lower()
+    if "eşzamanlı istek" in low or "eszamanli istek" in low:
+        return True
+    return "concurrency_limit" in low or (
+        "concurrent" in low and ("request" in low or "limit" in low)
+    )
 
 
 class ApiKeyPool:
@@ -3028,6 +3043,10 @@ class SmartConverter:
                     evren_pool.mark_exhausted(key, detail)
                     continue
                 if kind == "cooldown":
+                    if is_evren_concurrency_limit_error(detail):
+                        # Eşzamanlı istek sınırı: anahtarı soğutma, kısa bekle ve aynı anahtarla tekrar dene
+                        time.sleep(EVREN_CONCURRENCY_429_WAIT_SEC)
+                        continue
                     evren_pool.mark_cooldown(key, KEY_COOLDOWN_SEC, detail)
                     continue
                 if kind == "transient" and transient_tries < 3:

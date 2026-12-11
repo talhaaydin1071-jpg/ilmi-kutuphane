@@ -1594,7 +1594,12 @@ def _render_single_pdf_panel(
 
         evren_model = EVREN_DEFAULT_MODEL
         evren_workers = EVREN_DEFAULT_WORKERS
+        evren_key_count = len(converter.evren_api_keys)
         if engine_key in ("evren", "dual"):
+            evren_worker_options = list(range(2, 11))
+            evren_default_workers = min(
+                evren_worker_options[-1], max(2, evren_key_count * 2)
+            )
             em1, em2, em3 = st.columns([1.5, 1.1, 1.6])
             with em1:
                 evren_model = st.selectbox(
@@ -1608,9 +1613,10 @@ def _render_single_pdf_panel(
                 evren_workers = int(
                     st.select_slider(
                         "EVREN Paralel Kanal",
-                        options=[8, 9, 10],
-                        value=EVREN_DEFAULT_WORKERS,
-                        key=f"evren_workers_{dup_check['sha256'][:10]}",
+                        options=evren_worker_options,
+                        value=evren_default_workers,
+                        key=f"evren_workers_{dup_check['sha256'][:10]}_{evren_key_count}",
+                        help="Varsayılan: EVREN anahtar sayısı × 2 (en az 2 kanal).",
                     )
                 )
             with em3:
