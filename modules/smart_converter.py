@@ -81,6 +81,7 @@ OCR_MAX_CONSECUTIVE_PAGE_ERRORS = 8
 # EVREN LLM API (OpenAI uyumlu, kartsız) ve çoklu anahtar havuzu ayarları
 EVREN_API_BASE_URL = "https://evren-llmapi.ssyz.org.tr/v1"
 EVREN_OCR_MODELS = ("dots-ocr", "deepseek-v4.1-flash")
+EVREN_OCR_ENDPOINT_MODELS = ("dots-ocr",)
 EVREN_DEFAULT_MODEL = "dots-ocr"
 EVREN_DEFAULT_WORKERS = 10
 EVREN_HTTP_TIMEOUT_SEC = 60.0
@@ -2761,6 +2762,23 @@ class SmartConverter:
             cache[api_key] = client
         return client
 
+    def _get_evren_ocr_client(self, api_key: str) -> Any:
+        """Her worker thread'e ve anahtara özel kalıcı EVREN OCR HTTP istemcisi."""
+        cache = self._thread_cache("evren_ocr_clients")
+        client = cache.get(api_key)
+        if client is None:
+            import httpx
+
+            client = httpx.Client(
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                },
+                timeout=EVREN_HTTP_TIMEOUT_SEC,
+            )
+            cache[api_key] = client
+        return client
+
     def _get_gemini_pool_client(self, api_key: str) -> Any:
         """Her worker thread'e ve anahtara özel kalıcı 45 sn timeout'lu `genai.Client`."""
         cache = self._thread_cache("gemini_clients")
@@ -2774,12 +2792,64 @@ class SmartConverter:
             cache[api_key] = client
         return client
 
+    def _evren_ocr_endpoint_once(
+        self, api_key: str, model: str, page_num: int, jpeg_bytes: bytes
+    ) -> Dict[str, Any]:
+        """`dots-ocr` sayfasını EVREN'in `POST /v1/ocr` ucuyla (base64 JSON) okur."""
+        client = self._get_evren_ocr_client(api_key)
+        b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
+        payload = {
+            "model": model,
+            "image": f"data:image/jpeg;base64,{b64_img}",
+        }
+
+        t0 = time.perf_counter()
+        response = client.post(f"{EVREN_API_BASE_URL.rstrip('/')}/ocr", json=payload)
+        latency = time.perf_counter() - t0
+
+        if response.status_code >= 400:
+            detail = (response.text or "").strip().replace("\n", " ")[:600]
+            error = RuntimeError(f"EVREN OCR HTTP {response.status_code}: {detail}")
+            error.status_code = response.status_code  # type: ignore[attr-defined]
+            raise error
+
+        data: Dict[str, Any] = {}
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                data = parsed
+            text: Any = data.get("text")
+        except ValueError:
+            text = response.text or ""
+        if not text and isinstance(data.get("pages"), list):
+            text = "\n\n".join(
+                str(page.get("text") or "")
+                for page in data["pages"]
+                if isinstance(page, dict)
+            )
+        usage = data.get("usage")
+        usage_dict = usage if isinstance(usage, dict) else {}
+        return {
+            "markdown": _strip_code_fences(str(text or "")),
+            "api_latency_sec": latency,
+            "prompt_tokens": int(usage_dict.get("prompt_tokens", 0) or 0),
+            "candidates_tokens": int(usage_dict.get("completion_tokens", 0) or 0),
+        }
+
     def _evren_ocr_once(
         self, api_key: str, model: str, page_num: int, jpeg_bytes: bytes
     ) -> Dict[str, Any]:
-        """Tek bir sayfayı EVREN üzerinde `reasoning_effort="none"` ve
-        `extra_body={"evren_tools": False}` ile okur. `reasoning_effort` desteklenmezse otomatik çıkarır.
+        """Tek bir sayfayı EVREN üzerinde okur.
+
+        `dots-ocr` seçildiğinde OpenAI uyumlu sohbet ucu yerine EVREN dokümanındaki
+        `POST /v1/ocr` endpoint'i kullanılır. Diğer modeller `reasoning_effort="none"` ve
+        `extra_body={"evren_tools": False}` ile `/v1/chat/completions` üzerinden okunur;
+        `reasoning_effort` desteklenmezse otomatik çıkarılır.
         """
+        model_name = (model or "").strip()
+        if model_name.lower() in EVREN_OCR_ENDPOINT_MODELS:
+            return self._evren_ocr_endpoint_once(api_key, model_name, page_num, jpeg_bytes)
+
         client = self._get_evren_client(api_key)
         b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
         messages = [
