@@ -67,10 +67,15 @@ from modules.llm_formatter import (
 from modules.mukabele_ui import render_mukabele_screen
 from modules.quota_guard import DEFAULT_MONTHLY_BUDGET_USD, QuotaGuard
 from modules.smart_converter import (
+    EVREN_DEFAULT_MODEL,
+    EVREN_DEFAULT_WORKERS,
+    EVREN_OCR_MODELS,
     SmartConverter,
     analyze_pdf,
     detect_word_format,
+    mask_api_key,
     natural_sort_key,
+    parse_api_key_list,
 )
 from modules.storage_manager import (
     DEFAULT_CLIENT_SECRET_FILE,
@@ -451,6 +456,11 @@ def _ensure_persistent_session_defaults() -> Dict[str, Any]:
     elif "cfg_drive_root_id" not in st.session_state:
         st.session_state["cfg_drive_root_id"] = ""
 
+    if not st.session_state.get("cfg_evren_keys") and persisted.get("evren_api_keys"):
+        st.session_state["cfg_evren_keys"] = persisted.get("evren_api_keys", "")
+    elif "cfg_evren_keys" not in st.session_state:
+        st.session_state["cfg_evren_keys"] = ""
+
     if "cfg_monthly_budget" not in st.session_state:
         st.session_state["cfg_monthly_budget"] = float(
             persisted.get("aylik_butce_usd", DEFAULT_MONTHLY_BUDGET_USD)
@@ -569,6 +579,7 @@ def _store_conversion_job(
         "method": result["method"],
         "is_cloud_ocr": result["is_cloud_ocr"],
         "total_cost_usd": result["total_cost_usd"],
+        "dual_ocr": result.get("dual_ocr"),
         "volume_override": volume_override,
         "approved": False,
     }
@@ -1038,19 +1049,50 @@ def _render_sidebar() -> Dict[str, Any]:
                             st.rerun()
 
             with s_tab_ocr:
-                gemini_key_val = st.text_input(
-                    "Gemini API Anahtarı (Taranmış PDF OCR)",
-                    value=st.session_state.get("cfg_gemini_key", ""),
-                    type="password",
-                    placeholder="AIza...",
-                    help="Girildiği anda ayarlar.json dosyasına otomatik kaydedilir.",
-                ).strip()
-                if gemini_key_val != st.session_state.get("cfg_gemini_key", ""):
-                    st.session_state["cfg_gemini_key"] = gemini_key_val
-                    save_persistent_settings(
-                        {"gemini_api_key": gemini_key_val},
-                        settings_path=DEFAULT_SETTINGS_FILE,
+                cur_gem_txt = st.session_state.get("cfg_gemini_key", "") or ""
+                cur_evren_txt = st.session_state.get("cfg_evren_keys", "") or ""
+                gem_list = parse_api_key_list(cur_gem_txt)
+                evren_list = parse_api_key_list(cur_evren_txt)
+                st.caption(
+                    f"🔑 Anahtar havuzu: **EVREN {len(evren_list)}** · **Gemini {len(gem_list)}** — "
+                    "kredi/limit biten anahtardan sıradakine, tüm EVREN anahtarları bitince Gemini havuzuna otomatik geçilir."
+                )
+                if evren_list or gem_list:
+                    st.caption(
+                        "Kayıtlı: "
+                        + ", ".join(
+                            [f"EVREN {mask_api_key(k)}" for k in evren_list[:3]]
+                            + [f"Gemini {mask_api_key(k)}" for k in gem_list[:3]]
+                        )
                     )
+                with st.expander(
+                    "✏️ API anahtar havuzlarını düzenle",
+                    expanded=not (evren_list or gem_list),
+                ):
+                    evren_txt_val = st.text_area(
+                        "EVREN API Anahtarları (EVREN_API_KEY)",
+                        value="\n".join(evren_list),
+                        height=90,
+                        placeholder="evren-anahtar-1\nevren-anahtar-2",
+                        help="Alt alta veya virgülle birden fazla anahtar girebilirsiniz. ayarlar.json içine kaydedilir (.gitignore ile gizli).",
+                    )
+                    gemini_txt_val = st.text_area(
+                        "Gemini API Anahtarları (GEMINI_API_KEY)",
+                        value="\n".join(gem_list),
+                        height=90,
+                        placeholder="AIza...\nAIza...",
+                        help="Ücretsiz katman Gemini (gemini-2.5-flash) anahtarları. Tier-1 modu ilk anahtarı kullanır.",
+                    )
+                    norm_evren = "\n".join(parse_api_key_list(evren_txt_val))
+                    norm_gem = "\n".join(parse_api_key_list(gemini_txt_val))
+                    if norm_evren != "\n".join(evren_list) or norm_gem != "\n".join(gem_list):
+                        st.session_state["cfg_evren_keys"] = norm_evren
+                        st.session_state["cfg_gemini_key"] = norm_gem
+                        save_persistent_settings(
+                            {"evren_api_keys": norm_evren, "gemini_api_key": norm_gem},
+                            settings_path=DEFAULT_SETTINGS_FILE,
+                        )
+                        st.rerun()
 
                 new_budget = float(
                     st.number_input(
@@ -1124,6 +1166,7 @@ def _render_sidebar() -> Dict[str, Any]:
 
     return {
         "gemini_api_key": st.session_state.get("cfg_gemini_key", ""),
+        "evren_api_keys": st.session_state.get("cfg_evren_keys", ""),
         "storage": storage,
         "quota_guard": quota_guard,
         "quota_status": quota_status,
@@ -1275,6 +1318,34 @@ def _render_tab_batch_convert(
         else:
             new_count += 1
 
+    batch_ocr_engine = "gemini"
+    batch_evren_model = EVREN_DEFAULT_MODEL
+    if any(Path(u.name).suffix.lower() == ".pdf" for u in ordered_uploads):
+        engine_labels = {
+            "evren": "🚀 EVREN Hızlı Paralel OCR (Kartsız)",
+            "dual": "⚖️ Çift Motorlu Mukabele (EVREN + Ücretsiz Gemini)",
+            "gemini": "☁️ Gemini 2.5 Flash Tier-1 (Ücretli)",
+        }
+        engine_order = (
+            ["evren", "dual", "gemini"] if converter.evren_api_keys else ["gemini", "evren", "dual"]
+        )
+        be_c1, be_c2 = st.columns([2.4, 1.2])
+        with be_c1:
+            batch_ocr_engine = st.selectbox(
+                "Taranmış PDF'ler için OCR motoru",
+                options=engine_order,
+                format_func=lambda k: engine_labels[k],
+                key="batch_ocr_engine_select",
+            )
+        with be_c2:
+            if batch_ocr_engine in ("evren", "dual"):
+                batch_evren_model = st.selectbox(
+                    "EVREN modeli",
+                    options=list(EVREN_OCR_MODELS),
+                    index=0,
+                    key="batch_evren_model_select",
+                )
+
     if len(ordered_uploads) == 1:
         act_col1, act_col2 = st.columns([2.6, 1.4])
     else:
@@ -1380,6 +1451,8 @@ def _render_tab_batch_convert(
             drive_sync_workers=8,
             drive_sync_progress_callback=_on_drive_sync,
             row_callback=_on_rows,
+            ocr_engine=batch_ocr_engine,
+            evren_model=batch_evren_model,
         )
 
         local_prog.progress(
@@ -1479,14 +1552,25 @@ def _render_single_pdf_panel(
         pc1, pc2, pc3 = st.columns([2.2, 1.1, 1.1])
         mode_opts = [
             "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
-            "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (150 DPI Gri-JPEG q=80 · 20 Kanal · 32'li Grup)",
+            "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (Ücretli · 20 Kanal)",
+            "🚀 EVREN Hızlı Paralel OCR (dots-ocr / deepseek-v4.1-flash - Kartsız)",
+            "⚖️ Çift Motorlu Mukabele Modu (EVREN + Ücretsiz Gemini gemini-2.5-flash)",
         ]
+        engine_map = {
+            mode_opts[0]: "local",
+            mode_opts[1]: "gemini",
+            mode_opts[2]: "evren",
+            mode_opts[3]: "dual",
+        }
+        default_engine_idx = 0
+        if analysis["is_scanned"]:
+            default_engine_idx = 2 if converter.evren_api_keys else 1
         with pc1:
-            chosen_engine = st.radio(
+            chosen_engine = st.selectbox(
                 "Dönüştürme Motoru",
                 options=mode_opts,
-                index=1 if analysis["is_scanned"] else 0,
-                horizontal=True,
+                index=default_engine_idx,
+                key=f"pdf_engine_select_{dup_check['sha256'][:10]}",
             )
         with pc2:
             start_page = int(
@@ -1504,20 +1588,51 @@ def _render_single_pdf_panel(
                 )
             )
 
-        use_ocr = chosen_engine == mode_opts[1]
+        engine_key = engine_map[chosen_engine]
+        use_ocr = engine_key != "local"
         sel_pages = end_page - start_page + 1
+
+        evren_model = EVREN_DEFAULT_MODEL
+        evren_workers = EVREN_DEFAULT_WORKERS
+        if engine_key in ("evren", "dual"):
+            em1, em2, em3 = st.columns([1.5, 1.1, 1.6])
+            with em1:
+                evren_model = st.selectbox(
+                    "EVREN OCR Modeli",
+                    options=list(EVREN_OCR_MODELS),
+                    index=0,
+                    key=f"evren_model_{dup_check['sha256'][:10]}",
+                    help="dots-ocr varsayılan (belge OCR modeli); deepseek-v4.1-flash seçenekli.",
+                )
+            with em2:
+                evren_workers = int(
+                    st.select_slider(
+                        "EVREN Paralel Kanal",
+                        options=[8, 9, 10],
+                        value=EVREN_DEFAULT_WORKERS,
+                        key=f"evren_workers_{dup_check['sha256'][:10]}",
+                    )
+                )
+            with em3:
+                st.caption(
+                    f"🔑 EVREN {len(converter.evren_api_keys)} anahtar · Gemini {len(converter.gemini_api_keys)} anahtar"
+                    + (" (yedek)" if engine_key == "evren" else " (2. motor)")
+                    + " · metin düzeltilmeden okunur, okunamayan yere `[?]` konur."
+                )
 
         use_ckpt = True
         if use_ocr:
-            ckpt_info = converter.get_ocr_checkpoint_status(
-                pdf_bytes=file_bytes, start_page=start_page, end_page=end_page
+            ckpt_info = converter.get_engine_checkpoint_summary(
+                pdf_bytes=file_bytes,
+                start_page=start_page,
+                end_page=end_page,
+                engine_key=engine_key,
             )
             if ckpt_info["has_checkpoint"]:
-                saved_cnt = ckpt_info["saved_pages_in_range"]
                 ck_c1, ck_c2 = st.columns([3.4, 1.1])
                 with ck_c1:
                     use_ckpt = st.checkbox(
-                        f"💾 Yarım kalan kayıttan devam et ({saved_cnt} / {sel_pages} sayfa diskte hazır — kaldığı sayfadan başlar)",
+                        f"💾 Yarım kalan kayıttan devam et ({ckpt_info['detail']} / {sel_pages} sayfa diskte hazır — kaldığı sayfadan başlar)",
                         value=True,
                         key=f"use_ocr_ckpt_{dup_check['sha256'][:10]}",
                     )
@@ -1578,21 +1693,40 @@ def _render_single_pdf_panel(
                         f"✓ Arşivlendi: `{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}`"
                     )
             else:
-                if not quota_guard.is_quota_available():
-                    st.error("Cloud OCR bütçe kilidi aktif ($0.50 altı).")
-                    return
-                if not gemini_api_key.strip():
-                    st.error(
-                        "Sol menüdeki '⚙️ Sistem ve Bulut Bağlantıları -> API & Bütçe' sekmesinden Gemini API anahtarını girin."
-                    )
-                    return
+                if engine_key == "gemini":
+                    if not quota_guard.is_quota_available():
+                        st.error("Cloud OCR bütçe kilidi aktif ($0.50 altı).")
+                        return
+                    if not converter.gemini_api_keys:
+                        st.error(
+                            "Sol menüdeki '⚙️ Sistem ve Bulut Bağlantıları -> API & Bütçe' sekmesinden Gemini API anahtarını girin."
+                        )
+                        return
+                elif engine_key == "evren":
+                    if not converter.evren_api_keys and not converter.gemini_api_keys:
+                        st.error(
+                            "EVREN OCR için 'API & Bütçe' sekmesine en az bir EVREN (veya yedek Gemini) anahtarı girin."
+                        )
+                        return
+                else:
+                    if not converter.evren_api_keys or not converter.gemini_api_keys:
+                        st.error(
+                            "Çift motorlu mukabele için 'API & Bütçe' sekmesine hem EVREN hem (ücretsiz) Gemini anahtarı girin."
+                        )
+                        return
 
+                engine_title = {
+                    "gemini": "⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup)",
+                    "evren": f"🚀 EVREN {evren_model} ({evren_workers} Kanal)",
+                    "dual": f"⚖️ Çift Motor (EVREN {evren_model} + Gemini ücretsiz)",
+                }[engine_key]
                 ocr_prog = st.progress(
                     0.0,
-                    text=f"⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup · 150 DPI Gri-JPEG q=80): 0 / {sel_pages} sayfa...",
+                    text=f"{engine_title} · 150 DPI Gri-JPEG q=80: 0 / {sel_pages} sayfa...",
                 )
                 diag_slot = st.empty()
                 err_slot = st.empty()
+                event_slot = st.empty()
                 diag_slot.markdown(
                     "<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
                     "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme: 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 16-32 sayfada kayıt)"
@@ -1612,11 +1746,22 @@ def _render_single_pdf_panel(
                     to_cnt = u_info.get("timeout_count", 0)
                     live_err = (u_info.get("last_error") or "").strip()
                     ckpt_note = f" · Checkpoint'ten: {resumed_n}" if resumed_n > 0 else ""
+                    cost_note = (
+                        "Kartsız / Ücretsiz"
+                        if u_info.get("is_free_engine")
+                        else f"Bu oturum: ${run_cost:.4f}"
+                    )
+                    track_note = " · ".join(
+                        f"{tv.get('label', tk)} {tv.get('done', 0)}/{tv.get('total', tot_s)}"
+                        + (f" (Gemini yedeği {tv['fallback']})" if tv.get("fallback") else "")
+                        for tk, tv in (u_info.get("track_status") or {}).items()
+                    )
                     ocr_prog.progress(
                         min(1.0, done_i / max(1, tot_s)),
                         text=(
-                            f"⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup): {done_i} / {tot_s} sayfa "
-                            f"(Son: s.{p_no}{ckpt_note} · Görsel: ~{avg_kb:.0f} KB · Bu oturum: ${run_cost:.4f})"
+                            f"{engine_title}: {done_i} / {tot_s} sayfa "
+                            f"(Son: s.{p_no}{ckpt_note} · Görsel: ~{avg_kb:.0f} KB · {cost_note})"
+                            + (f" · {track_note}" if track_note else "")
                         ),
                     )
                     rl_color = "#B91C1C" if rl_429 > 0 else "#065F46"
@@ -1633,25 +1778,75 @@ def _render_single_pdf_panel(
                         f"{to_note}</div>",
                         unsafe_allow_html=True,
                     )
+                    engine_events = u_info.get("engine_events") or []
+                    if engine_events:
+                        event_slot.info(
+                            "🔁 Anahtar / motor geçişleri:\n\n"
+                            + "\n".join(f"- {ev}" for ev in engine_events[-5:])
+                        )
                     if live_err:
                         err_slot.warning(f"⚠️ Son OCR Uyarı / API Mesajı: {live_err}")
 
                 try:
-                    result = converter.convert_scanned_pdf_with_gemini(
-                        pdf_bytes=file_bytes,
-                        start_page=start_page,
-                        end_page=end_page,
-                        filename=filename,
-                        max_workers=20,
-                        chunk_size=32,
-                        use_checkpoint=use_ckpt,
-                        progress_callback=_on_ocr_page,
-                    )
+                    if engine_key == "evren":
+                        result = converter.convert_scanned_pdf_with_evren(
+                            pdf_bytes=file_bytes,
+                            start_page=start_page,
+                            end_page=end_page,
+                            filename=filename,
+                            model=evren_model,
+                            max_workers=evren_workers,
+                            use_checkpoint=use_ckpt,
+                            progress_callback=_on_ocr_page,
+                        )
+                    elif engine_key == "dual":
+                        result = converter.convert_scanned_pdf_dual(
+                            pdf_bytes=file_bytes,
+                            start_page=start_page,
+                            end_page=end_page,
+                            filename=filename,
+                            evren_model=evren_model,
+                            evren_workers=evren_workers,
+                            use_checkpoint=use_ckpt,
+                            progress_callback=_on_ocr_page,
+                        )
+                    else:
+                        result = converter.convert_scanned_pdf_with_gemini(
+                            pdf_bytes=file_bytes,
+                            start_page=start_page,
+                            end_page=end_page,
+                            filename=filename,
+                            max_workers=20,
+                            chunk_size=32,
+                            use_checkpoint=use_ckpt,
+                            progress_callback=_on_ocr_page,
+                        )
                 except Exception as ocr_exc:
                     err_slot.warning(
-                        f"⚠️ **Gemini OCR API / Parametre Hatası:**\n\n`{ocr_exc}`"
+                        f"⚠️ **OCR API / Parametre Hatası ({engine_title}):**\n\n`{ocr_exc}`"
                     )
                     return
+
+                if result.get("key_events"):
+                    event_slot.info(
+                        "🔁 Anahtar / motor geçişleri:\n\n"
+                        + "\n".join(f"- {ev}" for ev in result["key_events"][-8:])
+                    )
+
+                dual_summary = result.get("dual_summary") or {}
+                dual_conflicts = int(dual_summary.get("total_conflicts", 0) or 0)
+                if engine_key == "dual":
+                    st.info(
+                        f"⚖️ Çift motor karşılaştırması: {dual_summary.get('compared_pages', 0)} sayfa karşılaştırıldı · "
+                        f"**{len(dual_summary.get('conflict_pages', []))} ihtilaflı sayfa / {dual_conflicts} kelime ayrılığı** · "
+                        f"yalnız hareke farkı {dual_summary.get('tashkeel_only_diffs', 0)} (ihtilaf sayılmadı)."
+                    )
+                    if run_direct and dual_conflicts > 0:
+                        st.warning(
+                            "İhtilaflı kelimeler bulunduğu için eser doğrudan arşivlenmedi; "
+                            "'🔍 Mukabele & OCR Kontrolü' sekmesinde doğru okumaları seçip arşivleyin."
+                        )
+                        run_mukabele, run_direct = True, False
 
                 if run_mukabele:
                     _store_conversion_job(
@@ -2354,8 +2549,13 @@ def main() -> None:
     index_data: Dict[str, Any] = cfg["index_data"]
     total_books: int = cfg["total_books"]
     gemini_api_key: str = cfg["gemini_api_key"]
+    evren_api_keys: str = cfg.get("evren_api_keys", "")
 
-    converter = SmartConverter(quota_guard=quota_guard, gemini_api_key=gemini_api_key)
+    converter = SmartConverter(
+        quota_guard=quota_guard,
+        gemini_api_key=gemini_api_key,
+        evren_api_keys=evren_api_keys,
+    )
     archiver = CenturyArchiver(
         storage=storage, quota_guard=quota_guard, gemini_api_key=gemini_api_key
     )

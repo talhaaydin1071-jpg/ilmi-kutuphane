@@ -117,13 +117,41 @@ def parse_oauth_token_payload(raw_value: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _secret_value_as_key_text(raw: Any) -> str:
+    """`st.secrets` değerini (tek metin, virgüllü metin veya TOML dizisi) alt alta anahtar metnine çevirir."""
+    if raw is None:
+        return ""
+    if isinstance(raw, (list, tuple, set)):
+        return "\n".join(str(item).strip() for item in raw if str(item).strip())
+    return str(raw).strip()
+
+
 def resolve_cloud_gemini_api_key() -> str:
-    """Önce ortam değişkeninden, yoksa `st.secrets['GEMINI_API_KEY']` üzerinden API anahtarını okur."""
-    env_val = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if env_val:
-        return env_val
-    sec_val = read_streamlit_secret("GEMINI_API_KEY", "")
-    return str(sec_val or "").strip()
+    """Önce ortam değişkeninden, yoksa `st.secrets['GEMINI_API_KEY']` üzerinden API anahtar(lar)ını okur.
+    Birden fazla anahtar alt alta, virgülle veya TOML dizisi olarak verilebilir.
+    """
+    for env_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS"):
+        env_val = (os.getenv(env_key) or "").strip()
+        if env_val:
+            return env_val
+    for sec_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS"):
+        sec_val = _secret_value_as_key_text(read_streamlit_secret(sec_key, None))
+        if sec_val:
+            return sec_val
+    return ""
+
+
+def resolve_cloud_evren_api_keys() -> str:
+    """Ortam değişkeni veya `st.secrets['EVREN_API_KEY']` üzerinden EVREN anahtar havuzunu okur."""
+    for env_key in ("EVREN_API_KEY", "EVREN_API_KEYS"):
+        env_val = (os.getenv(env_key) or "").strip()
+        if env_val:
+            return env_val
+    for sec_key in ("EVREN_API_KEY", "EVREN_API_KEYS"):
+        sec_val = _secret_value_as_key_text(read_streamlit_secret(sec_key, None))
+        if sec_val:
+            return sec_val
+    return ""
 
 
 def resolve_cloud_drive_folder_id() -> str:
@@ -232,6 +260,7 @@ def load_persistent_settings(
     cloud_budget = resolve_cloud_monthly_budget(default_budget_usd)
     defaults: Dict[str, Any] = {
         "gemini_api_key": resolve_cloud_gemini_api_key(),
+        "evren_api_keys": resolve_cloud_evren_api_keys(),
         "drive_root_folder_id": resolve_cloud_drive_folder_id(),
         "aylik_butce_usd": float(cloud_budget),
     }
@@ -258,6 +287,13 @@ def load_persistent_settings(
             else defaults["drive_root_folder_id"]
         )
 
+        raw_evren = loaded.get("evren_api_keys")
+        evren_keys_txt = (
+            _secret_value_as_key_text(raw_evren)
+            if raw_evren is not None and _secret_value_as_key_text(raw_evren) != ""
+            else defaults["evren_api_keys"]
+        )
+
         try:
             budget = max(
                 0.0,
@@ -273,6 +309,7 @@ def load_persistent_settings(
         return {
             **loaded,
             "gemini_api_key": gemini_key,
+            "evren_api_keys": evren_keys_txt,
             "drive_root_folder_id": drive_id,
             "aylik_butce_usd": round(budget, 2),
         }
@@ -291,6 +328,7 @@ def save_persistent_settings(
     )
     merged = {**current, **updates}
     merged["gemini_api_key"] = str(merged.get("gemini_api_key") or "").strip()
+    merged["evren_api_keys"] = _secret_value_as_key_text(merged.get("evren_api_keys"))
     merged["drive_root_folder_id"] = extract_drive_folder_id(
         str(merged.get("drive_root_folder_id") or "")
     )

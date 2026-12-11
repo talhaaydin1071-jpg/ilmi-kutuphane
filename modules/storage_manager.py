@@ -2,7 +2,7 @@
 
 Yerel ortamda `ayarlar.json` ve `token.json` dosyalarını okur; Streamlit Community Cloud
 üzerinde yerel dosyalar bulunmadığında otomatik olarak `st.secrets` içindeki
-`GEMINI_API_KEY`, `DRIVE_FOLDER_ID`, `GOOGLE_TOKEN_JSON` ve `APP_PASSWORD` değerlerini
+`GEMINI_API_KEY`, `EVREN_API_KEY` (çoklu anahtar), `DRIVE_FOLDER_ID`, `GOOGLE_TOKEN_JSON` ve `APP_PASSWORD` değerlerini
 kullanarak hiçbir kurulum sormadan doğrudan Google Drive'a bağlanır.
 """
 
@@ -33,6 +33,7 @@ from modules.gdrive_manager import (  # noqa: F401
     read_streamlit_secret,
     resolve_app_password,
     resolve_cloud_drive_folder_id,
+    resolve_cloud_evren_api_keys,
     resolve_cloud_gemini_api_key,
     resolve_cloud_monthly_budget,
     resolve_cloud_oauth_token,

@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 
 from modules.llm_formatter import build_bilingual_title_prefix, default_arabic_volume_name
-from modules.smart_converter import find_suspicious_items, render_pdf_page_png
+from modules.smart_converter import (
+    find_suspicious_items,
+    list_dual_diff_markers,
+    render_pdf_page_png,
+    resolve_dual_diff_marker,
+)
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -38,6 +43,12 @@ def _markdown_to_rtl_preview_html(md_text: str) -> str:
             r"<mark style='background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:4px;font-weight:600;'>\1</mark>",
             esc,
         )
+        # `⟦EVREN: … | GEMINI: …⟧` çift motor ayrılıklarını lacivert vurguyla göster
+        esc = re.sub(
+            r"(⟦EVREN: .*?⟧)",
+            r"<mark style='background:#E0E7FF;color:#1B365D;padding:1px 6px;border-radius:4px;font-weight:600;'>\1</mark>",
+            esc,
+        )
         if esc.startswith("### "):
             lines_out.append(
                 f"<div style='font-size:1.12rem;font-weight:700;color:#1B365D;margin:0.55rem 0 0.25rem;'>{esc[4:]}</div>"
@@ -56,6 +67,42 @@ def _markdown_to_rtl_preview_html(md_text: str) -> str:
             lines_out.append(f"<div style='margin-bottom:0.35rem;'>{esc}</div>")
     inner = "".join(lines_out)
     return f"<div class='ilmi-rtl-preview' dir='rtl'>{inner}</div>"
+
+
+def _editor_key(job: Dict[str, Any], page_idx: int) -> str:
+    return f"mukabele_editor_{job.get('sha256', 'doc')}_{page_idx}"
+
+
+def _live_page_text(job: Dict[str, Any], page_idx: int) -> str:
+    pages = job.get("pages") or []
+    if not (0 <= page_idx < len(pages)):
+        return ""
+    return st.session_state.get(_editor_key(job, page_idx), pages[page_idx].get("markdown", "") or "")
+
+
+def _apply_dual_choice(
+    job: Dict[str, Any], page_idx: int, marker_index: Optional[int], choice: str
+) -> None:
+    """Buton geri çağırması: seçilen `⟦EVREN | GEMINI⟧` işaretini (None ise sayfadaki tümünü) çözer."""
+    pages = job.get("pages") or []
+    if not (0 <= page_idx < len(pages)):
+        return
+    updated = resolve_dual_diff_marker(_live_page_text(job, page_idx), marker_index, choice)
+    pages[page_idx]["markdown"] = updated
+    st.session_state[_editor_key(job, page_idx)] = updated
+
+
+def _apply_dual_choice_all_pages(job: Dict[str, Any], choice: str) -> None:
+    for idx in range(len(job.get("pages") or [])):
+        if list_dual_diff_markers(_live_page_text(job, idx)):
+            _apply_dual_choice(job, idx, None, choice)
+
+
+def _short_label(text: str, limit: int = 30) -> str:
+    clean = " ".join((text or "").split())
+    if not clean or clean == "∅":
+        return "(boş / yok)"
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
 
 def render_mukabele_screen(
@@ -131,6 +178,86 @@ def render_mukabele_screen(
     )
     st.markdown(summary_html, unsafe_allow_html=True)
 
+    # ── 1b. ÇİFT MOTORLU MUKABELE FARK RAPORU (İHTİLAFLI SAYFALAR ÜSTTE) ──
+    dual_data: Dict[str, Any] = job.get("dual_ocr") or {}
+    dual_conflict_rows: List[Tuple[int, int, int]] = []
+    if dual_data:
+        for idx_d, pg_d in enumerate(pages):
+            n_markers = len(list_dual_diff_markers(_live_page_text(job, idx_d)))
+            if n_markers:
+                dual_conflict_rows.append((idx_d, int(pg_d.get("page_number", idx_d + 1)), n_markers))
+        open_markers = sum(r[2] for r in dual_conflict_rows)
+        tashkeel_total = sum(int(v.get("tashkeel_only_diffs", 0) or 0) for v in dual_data.values())
+        tatweel_punct_total = sum(
+            int(v.get("tatweel_only_diffs", 0) or 0) + int(v.get("punctuation_only_diffs", 0) or 0)
+            for v in dual_data.values()
+        )
+        fallback_pages = sum(
+            1 for v in dual_data.values() if "yedeğ" in str(v.get("evren_engine", "")).lower()
+        )
+        with st.container(border=True):
+            st.markdown(
+                "<div class='ilmi-pane-header'>⚖️ Çift Motorlu Mukabele Fark Raporu (EVREN ⟷ GEMINI)</div>",
+                unsafe_allow_html=True,
+            )
+            dm1, dm2, dm3, dm4 = st.columns(4)
+            dm1.metric("İhtilaflı Sayfa", len(dual_conflict_rows))
+            dm2.metric("Açık Kelime Ayrılığı", open_markers)
+            dm3.metric("Yalnız Hareke Farkı", tashkeel_total, help="İhtilaf sayılmadı; yalnızca bilgi amaçlı.")
+            dm4.metric("Keşîde / Noktalama", tatweel_punct_total, help="İhtilaf sayılmadı; yalnızca bilgi amaçlı.")
+            if fallback_pages:
+                st.caption(
+                    f"ℹ️ {fallback_pages} sayfada EVREN anahtarları tükendiği için EVREN tarafı da Gemini ile okundu."
+                )
+            if dual_conflict_rows:
+                bulk_c1, bulk_c2 = st.columns(2)
+                with bulk_c1:
+                    st.button(
+                        "✅ Tüm kitapta EVREN okumasını kabul et",
+                        key="dual_accept_all_evren",
+                        use_container_width=True,
+                        on_click=_apply_dual_choice_all_pages,
+                        args=(job, "evren"),
+                    )
+                with bulk_c2:
+                    st.button(
+                        "✅ Tüm kitapta GEMINI okumasını kabul et",
+                        key="dual_accept_all_gemini",
+                        use_container_width=True,
+                        on_click=_apply_dual_choice_all_pages,
+                        args=(job, "gemini"),
+                    )
+                with st.expander(
+                    f"📋 İhtilaflı Sayfalar ({len(dual_conflict_rows)} sayfa — en çok ayrışan üstte)",
+                    expanded=True,
+                ):
+                    for idx_d, pno_d, cnt_d in sorted(dual_conflict_rows, key=lambda r: (-r[2], r[1]))[:80]:
+                        preview_pairs = " · ".join(
+                            f"{_short_label(m['evren'], 18)} ⟷ {_short_label(m['gemini'], 18)}"
+                            for m in list_dual_diff_markers(_live_page_text(job, idx_d))[:3]
+                        )
+                        dc1, dc2 = st.columns([5.2, 1.1])
+                        with dc1:
+                            st.markdown(
+                                f"**Sayfa {pno_d}** — {cnt_d} ayrılık: "
+                                f"<span class='ilmi-arabic-inline' dir='rtl'>{html.escape(preview_pairs)}</span>",
+                                unsafe_allow_html=True,
+                            )
+                        with dc2:
+                            if st.button(
+                                f"Sayfa {pno_d} →",
+                                key=f"jump_dual_page_{idx_d}",
+                                use_container_width=True,
+                            ):
+                                st.session_state["mukabele_selected_idx"] = idx_d
+                                st.rerun()
+                    if len(dual_conflict_rows) > 80:
+                        st.caption(f"… ve {len(dual_conflict_rows) - 80} ihtilaflı sayfa daha (sayfa seçiciden ulaşılabilir).")
+            else:
+                st.success(
+                    "✓ İki motor arasında (hareke, keşîde ve noktalama hariç) açık kelime ayrılığı kalmadı."
+                )
+
     # ── 2. ŞÜPHELİ KELİME HIZLI GEÇİŞ PANELİ (SADE, KOMPAKT) ──
     if total_sus > 0:
         with st.expander(
@@ -161,9 +288,12 @@ def render_mukabele_screen(
 
     # ── 3. SAYFA GEZİNTİ VE FİLTRE ÇUBUĞU ──
     if "mukabele_selected_idx" not in st.session_state:
-        st.session_state["mukabele_selected_idx"] = (
-            sus_pages[0]["page_index"] if sus_pages else 0
-        )
+        if dual_conflict_rows:
+            st.session_state["mukabele_selected_idx"] = dual_conflict_rows[0][0]
+        else:
+            st.session_state["mukabele_selected_idx"] = (
+                sus_pages[0]["page_index"] if sus_pages else 0
+            )
 
     if st.session_state["mukabele_selected_idx"] >= len(pages):
         st.session_state["mukabele_selected_idx"] = 0
@@ -311,6 +441,56 @@ def render_mukabele_screen(
             if text_key not in st.session_state:
                 st.session_state[text_key] = active_page.get("markdown", "")
 
+            active_markers = (
+                list_dual_diff_markers(st.session_state.get(text_key, "")) if dual_data else []
+            )
+            if active_markers:
+                st.markdown(
+                    f"<div style='font-size:0.84rem;font-weight:600;color:#1B365D;margin-bottom:0.35rem;'>"
+                    f"⚖️ Bu sayfada {len(active_markers)} ayrılık — doğru okumayı tek tıkla seçin:</div>",
+                    unsafe_allow_html=True,
+                )
+                with st.container(height=min(300, 52 * min(len(active_markers), 40) + 12), border=False):
+                    for mk in active_markers[:40]:
+                        mc0, mc1, mc2 = st.columns([0.35, 1.0, 1.0])
+                        with mc0:
+                            st.markdown(f"**{mk['index'] + 1}.**")
+                        with mc1:
+                            st.button(
+                                f"EVREN: {_short_label(mk['evren'])}",
+                                key=f"dual_pick_{active_idx}_{mk['index']}_evren",
+                                use_container_width=True,
+                                on_click=_apply_dual_choice,
+                                args=(job, active_idx, mk["index"], "evren"),
+                            )
+                        with mc2:
+                            st.button(
+                                f"GEMINI: {_short_label(mk['gemini'])}",
+                                key=f"dual_pick_{active_idx}_{mk['index']}_gemini",
+                                use_container_width=True,
+                                on_click=_apply_dual_choice,
+                                args=(job, active_idx, mk["index"], "gemini"),
+                            )
+                if len(active_markers) > 40:
+                    st.caption(f"… ilk 40 ayrılık gösteriliyor (toplam {len(active_markers)}).")
+                pa1, pa2 = st.columns(2)
+                with pa1:
+                    st.button(
+                        "Bu sayfada tümünü EVREN yap",
+                        key=f"dual_page_all_evren_{active_idx}",
+                        use_container_width=True,
+                        on_click=_apply_dual_choice,
+                        args=(job, active_idx, None, "evren"),
+                    )
+                with pa2:
+                    st.button(
+                        "Bu sayfada tümünü GEMINI yap",
+                        key=f"dual_page_all_gemini_{active_idx}",
+                        use_container_width=True,
+                        on_click=_apply_dual_choice,
+                        args=(job, active_idx, None, "gemini"),
+                    )
+
             edited_text = st.text_area(
                 "Markdown Metni",
                 key=text_key,
@@ -328,10 +508,40 @@ def render_mukabele_screen(
                     unsafe_allow_html=True,
                 )
 
+    # ── 4b. AKTİF SAYFANIN HAM MOTOR ÇIKTILARI (EVREN ⟷ GEMINI) ──
+    raw_dual = dual_data.get(str(active_page_num)) if dual_data else None
+    if raw_dual:
+        with st.expander("🔎 Bu sayfanın ham motor çıktıları (EVREN ⟷ GEMINI)", expanded=False):
+            sim_val = raw_dual.get("similarity")
+            st.caption(
+                (f"Kelime benzerliği: %{float(sim_val) * 100:.1f} · " if sim_val is not None else "")
+                + f"Yalnız hareke farkı: {raw_dual.get('tashkeel_only_diffs', 0)} · "
+                + f"Keşîde: {raw_dual.get('tatweel_only_diffs', 0)} · "
+                + f"Noktalama: {raw_dual.get('punctuation_only_diffs', 0)}"
+            )
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                st.caption(f"EVREN — {raw_dual.get('evren_engine') or 'EVREN'}")
+                st.markdown(_markdown_to_rtl_preview_html(raw_dual.get("evren", "")), unsafe_allow_html=True)
+            with rc2:
+                st.caption(f"GEMINI — {raw_dual.get('gemini_engine') or 'gemini-2.5-flash'}")
+                st.markdown(_markdown_to_rtl_preview_html(raw_dual.get("gemini", "")), unsafe_allow_html=True)
+
+    remaining_dual_markers = (
+        sum(len(list_dual_diff_markers(_live_page_text(job, i))) for i in range(len(pages)))
+        if dual_data
+        else 0
+    )
+
     # ── 5. ONAY VE ARŞİVLEMEYE GEÇİŞ ──
     act_left, act_right = st.columns([2.4, 1.3])
     with act_left:
-        if total_sus > 0:
+        if remaining_dual_markers > 0:
+            st.caption(
+                f"⚖️ Henüz çözülmemiş {remaining_dual_markers} adet `⟦EVREN | GEMINI⟧` ayrılığı var. "
+                "Arşivlemeden önce tümünü seçin (yukarıdaki toplu butonları da kullanabilirsiniz)."
+            )
+        elif total_sus > 0:
             st.caption(
                 f"Not: Metinde {total_sus} adet `[⚠️ŞÜPHELİ: ...]` etiketi bulunuyor. "
                 "Dilerseniz düzelttikten sonra, dilerseniz mevcut haliyle onaylayıp arşivleyebilirsiniz."
@@ -344,7 +554,11 @@ def render_mukabele_screen(
             type="primary",
             use_container_width=True,
             key="mukabele_approve_btn",
+            disabled=remaining_dual_markers > 0,
         ):
             job["approved"] = True
+
+    if remaining_dual_markers > 0:
+        job["approved"] = False
 
     return bool(job.get("approved", False))

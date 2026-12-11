@@ -52,6 +52,7 @@ from modules.llm_formatter import (
 )
 from modules.quota_guard import QuotaGuard
 from modules.smart_converter import (
+    EVREN_DEFAULT_MODEL,
     GEMINI_OCR_MODEL,
     LOCAL_ZERO_QUOTA_EXTENSIONS,
     SmartConverter,
@@ -59,6 +60,7 @@ from modules.smart_converter import (
     fast_html_bytes_to_markdown,
     find_suspicious_items,
     natural_sort_key,
+    parse_api_key_list,
     render_pdf_page_png,
 )
 
@@ -952,7 +954,8 @@ class CenturyArchiver:
     ) -> None:
         self.storage = storage
         self.quota_guard = quota_guard
-        self.gemini_api_key = (gemini_api_key or os.getenv("GEMINI_API_KEY") or "").strip()
+        _gem_keys = parse_api_key_list(gemini_api_key or os.getenv("GEMINI_API_KEY") or "")
+        self.gemini_api_key = _gem_keys[0] if _gem_keys else ""
 
     def extract_metadata_local(
         self,
@@ -1437,6 +1440,8 @@ def run_batch_convert_and_archive(
     drive_sync_workers: int = 8,
     drive_sync_progress_callback: Optional[Callable[[int, int, str], None]] = None,
     row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+    ocr_engine: str = "gemini",
+    evren_model: str = EVREN_DEFAULT_MODEL,
 ) -> Dict[str, Any]:
     """Yüksek Hızlı Toplu Bağımsız Kitap Çeviri ve Arşivleme Motoru (0 Gemini Künye Kotası).
 
@@ -1598,7 +1603,16 @@ def run_batch_convert_and_archive(
                 if not pdf_info["is_scanned"]:
                     conv_res = converter.convert_digital_pdf_local(fbytes)
                 else:
-                    if not quota_guard.is_quota_available() or not (gemini_api_key or "").strip():
+                    engine_sel = (ocr_engine or "gemini").strip().lower()
+                    if engine_sel == "evren":
+                        engine_ready = bool(converter.evren_api_keys or converter.gemini_api_keys)
+                    elif engine_sel == "dual":
+                        engine_ready = bool(converter.evren_api_keys and converter.gemini_api_keys)
+                    else:
+                        engine_ready = quota_guard.is_quota_available() and bool(
+                            (gemini_api_key or "").strip()
+                        )
+                    if not engine_ready:
                         skipped_locked_count += 1
                         summary_rows.append(
                             {
@@ -1629,13 +1643,32 @@ def run_batch_convert_and_archive(
                                 ),
                             )
 
-                    conv_res = converter.convert_scanned_pdf_with_gemini(
-                        pdf_bytes=fbytes,
-                        start_page=1,
-                        end_page=pdf_info["total_pages"],
-                        filename=fname,
-                        progress_callback=_on_batch_pdf_ocr,
-                    )
+                    if engine_sel == "evren":
+                        conv_res = converter.convert_scanned_pdf_with_evren(
+                            pdf_bytes=fbytes,
+                            start_page=1,
+                            end_page=pdf_info["total_pages"],
+                            filename=fname,
+                            model=evren_model,
+                            progress_callback=_on_batch_pdf_ocr,
+                        )
+                    elif engine_sel == "dual":
+                        conv_res = converter.convert_scanned_pdf_dual(
+                            pdf_bytes=fbytes,
+                            start_page=1,
+                            end_page=pdf_info["total_pages"],
+                            filename=fname,
+                            evren_model=evren_model,
+                            progress_callback=_on_batch_pdf_ocr,
+                        )
+                    else:
+                        conv_res = converter.convert_scanned_pdf_with_gemini(
+                            pdf_bytes=fbytes,
+                            start_page=1,
+                            end_page=pdf_info["total_pages"],
+                            filename=fname,
+                            progress_callback=_on_batch_pdf_ocr,
+                        )
             else:
                 raise ValueError(f"Desteklenmeyen uzantı: {ext}")
 
@@ -1713,6 +1746,7 @@ def run_batch_convert_and_archive(
                             "is_cloud_ocr": conv_res["is_cloud_ocr"],
                             "total_cost_usd": conv_res["total_cost_usd"],
                             "volume_override": int(book_meta["cilt_no"]),
+                            "dual_ocr": conv_res.get("dual_ocr"),
                             "approved": False,
                         },
                         "metadata": book_meta,

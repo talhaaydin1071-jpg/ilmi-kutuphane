@@ -20,8 +20,10 @@ Kotaya Bağlı Bulut OCR:
 
 from __future__ import annotations
 
+import base64
 import collections
 import concurrent.futures
+import difflib
 import hashlib
 import html
 import io
@@ -35,6 +37,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,12 +75,40 @@ OCR_CHUNK_SIZE = OCR_BATCH_GROUP_SIZE
 OCR_SLIDING_WINDOW_SIZE = OCR_BATCH_GROUP_SIZE
 OCR_HTTP_TIMEOUT_MS = 45000
 OCR_HTTP_TIMEOUT_SEC = 45.0
+OCR_PROBE_TIMEOUT_SEC = 240.0
+OCR_MAX_CONSECUTIVE_PAGE_ERRORS = 8
+
+# EVREN LLM API (OpenAI uyumlu, kartsız) ve çoklu anahtar havuzu ayarları
+EVREN_API_BASE_URL = "https://evren-llmapi.ssyz.org.tr/v1"
+EVREN_OCR_MODELS = ("dots-ocr", "deepseek-v4.1-flash")
+EVREN_DEFAULT_MODEL = "dots-ocr"
+EVREN_DEFAULT_WORKERS = 10
+EVREN_HTTP_TIMEOUT_SEC = 60.0
+DUAL_GEMINI_FREE_WORKERS = 4
+KEY_COOLDOWN_SEC = 60.0
+
+# Motor bazlı checkpoint önbellekleri: (etiket, motor filtresi). "" = ana (önceki Tier-1) kayıt.
+EVREN_FAST_SEED_SPECS: List[Tuple[str, Optional[str]]] = [("evren", None), ("", None)]
+EVREN_FAST_SAVE_SPECS: List[Tuple[str, Optional[str]]] = [("evren", "evren"), ("", None)]
+DUAL_EVREN_SEED_SPECS: List[Tuple[str, Optional[str]]] = [("evren", None), ("", "evren")]
+DUAL_GEMINI_SEED_SPECS: List[Tuple[str, Optional[str]]] = [("gemini", None), ("", "gemini")]
+
+# Metni düzeltmeden / tamamlamadan birebir okuma talimatı (EVREN ve çift motor modu)
+STRICT_OCR_TRANSCRIBE_PROMPT = (
+    "Bu görüntü klasik bir Arapça / Urduca / Osmanlıca matbu eserin {page}. sayfasıdır. "
+    "Sayfadaki ana metni ve çizgi altındaki dipnotları GÖRDÜĞÜN GİBİ, harfi harfine Markdown olarak aktar. "
+    "Metni DÜZELTME, TAMAMLAMA, ÖZETLEME veya yorumlama; imla ve dizgi hatalarını olduğu gibi bırak. "
+    "Okunamayan veya emin olmadığın her kelimenin yerine yalnızca `[?]` yaz. "
+    "Yalnızca sayfa metnini döndür; açıklama, giriş cümlesi veya ```markdown çiti ekleme."
+)
 
 # `[?]`, `[⚠️ŞÜPHELİ: ...]` veya `[Sayfa X OCR zaman aşımı ...]` etiketlerini yakalar
 SUSPICIOUS_TAG_RE = re.compile(
-    r"(?:\[\s*⚠️?\s*ŞÜPHELİ\s*:[^\]]*\]|\[\s*Sayfa\s+\d+\s+OCR\s+zaman\s+aşımı[^\]]*\]|\[\?\](?!\())",
+    r"(?:\[\s*⚠️?\s*ŞÜPHELİ\s*:[^\]]*\]|\[\s*Sayfa\s+\d+\s+OCR\s+(?:zaman\s+aşımı|hatası)[^\]]*\]"
+    r"|\[\?\](?!\()|⟦EVREN:[^⟧]*⟧)",
     re.IGNORECASE | re.UNICODE,
 )
+_SUSPICIOUS_PREFILTER_TOKENS = ("ŞÜPHELİ", "şüpheli", "Şüphel", "[?]", "OCR zaman", "OCR hatası", "⟦")
 
 # Arapça ve Urduca (Nestalik / UTF-8) karakter blokları
 _ARABIC_BASIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
@@ -158,7 +189,7 @@ def find_suspicious_items(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     for idx, page in enumerate(pages):
         text = page.get("markdown", "") or ""
-        if "ŞÜPHELİ" not in text and "şüpheli" not in text and "Şüphel" not in text:
+        if not any(tok in text for tok in _SUSPICIOUS_PREFILTER_TOKENS):
             continue
         page_num = int(page.get("page_number", idx + 1))
         matches = list(SUSPICIOUS_TAG_RE.finditer(text))
@@ -187,6 +218,460 @@ def find_suspicious_items(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
         "suspicious_page_count": len(per_page),
         "pages": per_page,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ÇOKLU API ANAHTARI HAVUZU, EVREN ŞART ONAYI VE HATA SINIFLANDIRICI
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class OcrKeysExhaustedError(RuntimeError):
+    """Bir motorun (ve varsa yedeğinin) tüm API anahtarları tükendiğinde fırlatılır."""
+
+
+def parse_api_key_list(raw: Any) -> List[str]:
+    """Alt alta, virgül veya noktalı virgülle ayrılmış metinden ya da TOML dizisinden
+    sırası korunmuş benzersiz API anahtarı listesi üretir.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        candidates = [str(item) for item in raw]
+    else:
+        candidates = re.split(r"[\s,;]+", str(raw))
+    keys: List[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        key = cand.strip().strip("\"'").strip()
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
+def mask_api_key(key: str) -> str:
+    """Anahtarı arayüzde güvenle göstermek için `AIza…6QHw` biçiminde maskeler."""
+    k = (key or "").strip()
+    if len(k) <= 10:
+        return "****"
+    return f"{k[:4]}…{k[-4:]}"
+
+
+_CREDIT_EXHAUSTED_TOKENS = (
+    "insufficient",
+    "credit",
+    "kredi",
+    "balance",
+    "bakiye",
+    "payment required",
+    "billing",
+    "perday",
+    "per day",
+    "per_day",
+    "daily limit",
+    "günlük",
+    "budget",
+    "bütçe",
+    "out of credits",
+)
+
+
+def classify_api_error(exc: BaseException) -> str:
+    """API hatasını sınıflandırır: `exhausted` (kredi/günlük kota bitti), `auth` (geçersiz/yetkisiz anahtar),
+    `terms` (kullanım şartı onayı gerekli), `cooldown` (dakikalık hız limiti), `transient` (geçici ağ/sunucu),
+    `param` (desteklenmeyen parametre/model) veya `fatal`.
+    """
+    status: Optional[int] = None
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if val is None:
+            continue
+        try:
+            status = int(val)
+            break
+        except (TypeError, ValueError):
+            continue
+    if status is None:
+        resp = getattr(exc, "response", None)
+        try:
+            status = int(getattr(resp, "status_code", None))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            status = None
+
+    low = f"{type(exc).__name__}: {exc}".lower()
+    if "perminute" in low or "per minute" in low or "per_minute" in low:
+        return "cooldown"
+    if status == 402 or any(tok in low for tok in _CREDIT_EXHAUSTED_TOKENS):
+        return "exhausted"
+    if ("terms" in low or "şart" in low) and (
+        status in (400, 403, 451) or "accept" in low or "onay" in low
+    ):
+        return "terms"
+    if status == 401 or any(
+        tok in low
+        for tok in (
+            "api_key_invalid",
+            "invalid api key",
+            "invalid_api_key",
+            "incorrect api key",
+            "unauthorized",
+            "authentication",
+        )
+    ):
+        return "auth"
+    if status == 403 or "permission_denied" in low or "forbidden" in low:
+        return "auth"
+    if status == 429 or any(
+        tok in low for tok in ("rate limit", "rate_limit", "too many requests", "resource_exhausted")
+    ):
+        return "cooldown"
+    if status in (500, 502, 503, 504) or any(
+        tok in low
+        for tok in (
+            "timeout",
+            "timed out",
+            "temporarily",
+            "unavailable",
+            "connection",
+            "overloaded",
+            "remoteprotocol",
+        )
+    ):
+        return "transient"
+    if status in (400, 404, 422) or any(
+        tok in low
+        for tok in (
+            "invalid_argument",
+            "unknown name",
+            "unsupported",
+            "not supported",
+            "reasoning",
+            "badrequest",
+        )
+    ):
+        return "param"
+    return "fatal"
+
+
+class ApiKeyPool:
+    """Kredi/limit hatasında sıradaki anahtara geçen, iş parçacığı güvenli basit anahtar havuzu.
+
+    Tek bir kısa `Lock` kullanır; kilit tutulurken hiçbir ağ çağrısı veya bekleme yapılmaz.
+    """
+
+    def __init__(self, keys: Any, label: str) -> None:
+        self.label = label
+        self.keys: List[str] = parse_api_key_list(keys)
+        self._lock = threading.Lock()
+        self._cursor = 0
+        self._dead: Dict[str, str] = {}
+        self._cooldown_until: Dict[str, float] = {}
+        self._events: List[str] = []
+        self._notes: set[str] = set()
+        self.cooldown_count = 0
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    def acquire(self) -> Tuple[Optional[str], float]:
+        """`(anahtar, 0)` döndürür. Tüm canlı anahtarlar beklemedeyse `(None, bekleme_sn)`,
+        hepsi tükendiyse `(None, -1)` döndürür.
+        """
+        now = time.monotonic()
+        with self._lock:
+            total = len(self.keys)
+            if total == 0:
+                return None, -1.0
+            soonest: Optional[float] = None
+            for offset in range(total):
+                key = self.keys[(self._cursor + offset) % total]
+                if key in self._dead:
+                    continue
+                until = self._cooldown_until.get(key, 0.0)
+                if until <= now:
+                    return key, 0.0
+                soonest = until if soonest is None else min(soonest, until)
+            if soonest is None:
+                return None, -1.0
+            return None, max(0.5, soonest - now)
+
+    def _advance_past(self, key: str) -> None:
+        total = len(self.keys)
+        if total and self.keys[self._cursor % total] == key:
+            self._cursor = (self._cursor + 1) % total
+
+    def mark_exhausted(self, key: str, reason: str) -> None:
+        with self._lock:
+            if key in self._dead:
+                return
+            self._dead[key] = reason
+            self._advance_past(key)
+            alive = sum(1 for k in self.keys if k not in self._dead)
+            self._events.append(
+                f"{self.label} {mask_api_key(key)} devre dışı (kalan {alive}/{len(self.keys)}): {reason[:180]}"
+            )
+
+    def mark_cooldown(self, key: str, seconds: float, reason: str) -> None:
+        with self._lock:
+            self._cooldown_until[key] = time.monotonic() + max(1.0, float(seconds))
+            self.cooldown_count += 1
+            self._advance_past(key)
+            if self.cooldown_count <= 3 or self.cooldown_count % 10 == 0:
+                self._events.append(
+                    f"{self.label} {mask_api_key(key)} hız limitinde, {int(seconds)} sn beklemeye alındı: {reason[:120]}"
+                )
+
+    def note_once(self, note_id: str, message: str) -> None:
+        with self._lock:
+            if note_id in self._notes:
+                return
+            self._notes.add(note_id)
+            self._events.append(message)
+
+    def alive_count(self) -> int:
+        with self._lock:
+            return sum(1 for k in self.keys if k not in self._dead)
+
+    def events_snapshot(self) -> List[str]:
+        with self._lock:
+            return list(self._events)
+
+    def status_summary(self) -> str:
+        with self._lock:
+            alive = sum(1 for k in self.keys if k not in self._dead)
+            last_reason = next(reversed(self._dead.values()), "") if self._dead else ""
+        tail = f" · son sebep: {last_reason[:160]}" if last_reason else ""
+        return f"{self.label}: {alive}/{len(self.keys)} anahtar aktif{tail}"
+
+
+_EVREN_TERMS_ACCEPTED: Dict[str, str] = {}
+_EVREN_TERMS_LOCK = threading.Lock()
+
+
+def accept_evren_terms(
+    api_key: str, base_url: str = EVREN_API_BASE_URL, timeout_sec: float = 20.0
+) -> Tuple[bool, str]:
+    """Bir EVREN anahtarı ilk kullanıldığında `POST {base_url}/terms/accept` ile kullanım şartlarını
+    otomatik onaylar (anahtar başına süreç içinde bir kez).
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return False, "Boş EVREN anahtarı"
+    with _EVREN_TERMS_LOCK:
+        if key in _EVREN_TERMS_ACCEPTED:
+            return True, _EVREN_TERMS_ACCEPTED[key]
+    try:
+        import httpx
+
+        resp = httpx.post(
+            f"{base_url.rstrip('/')}/terms/accept",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={"accept": True, "accepted": True},
+            timeout=timeout_sec,
+        )
+        ok = resp.status_code < 400 or resp.status_code == 409
+        message = f"HTTP {resp.status_code}: {(resp.text or '')[:200]}"
+    except Exception as exc:
+        ok = False
+        message = f"{type(exc).__name__}: {exc}"
+    if ok:
+        with _EVREN_TERMS_LOCK:
+            _EVREN_TERMS_ACCEPTED[key] = message
+    return ok, message
+
+
+def forget_evren_terms(api_key: str) -> None:
+    """Sunucu şart onayını reddederse bir sonraki denemede onayın tekrar gönderilmesini sağlar."""
+    with _EVREN_TERMS_LOCK:
+        _EVREN_TERMS_ACCEPTED.pop((api_key or "").strip(), None)
+
+
+def _strip_code_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    return cleaned
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AKILLI ARAPÇA FARK (DIFF) MOTORU — HAREKE / KEŞÎDE / BOŞLUK NORMALİZASYONU
+# ─────────────────────────────────────────────────────────────────────────────
+
+_AR_TASHKEEL_RE = re.compile(
+    r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED\u08D3-\u08E1\u08E3-\u08FF]"
+)
+_AR_TATWEEL = "\u0640"
+_COMPARE_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+_DIFF_TOKEN_RE = re.compile(r"\n|[^\s]+")
+DUAL_DIFF_MARKER_RE = re.compile(r"⟦EVREN: (.*?) \| GEMINI: (.*?)⟧", re.DOTALL)
+DUAL_EMPTY_SIDE = "∅"
+
+
+def normalize_arabic_for_compare(text: str) -> str:
+    """Karşılaştırma anahtarı: NFKC + harekeler (tashkeel) ve keşîde (`ـ`) silinir,
+    noktalama/Markdown işaretleri ve fazla boşluklar tek boşluğa indirilir.
+    """
+    norm = unicodedata.normalize("NFKC", text or "")
+    norm = _AR_TASHKEEL_RE.sub("", norm).replace(_AR_TATWEEL, "")
+    norm = _COMPARE_NON_WORD_RE.sub(" ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _token_compare_key(token: str) -> str:
+    return normalize_arabic_for_compare(token).replace(" ", "")
+
+
+def _tokenize_for_diff(text: str) -> List[str]:
+    return _DIFF_TOKEN_RE.findall((text or "").replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _join_diff_tokens(tokens: List[str]) -> str:
+    pieces: List[str] = []
+    for tok in tokens:
+        if tok == "\n":
+            if pieces and pieces[-1] == " ":
+                pieces.pop()
+            pieces.append("\n")
+        else:
+            if pieces and pieces[-1] != "\n":
+                pieces.append(" ")
+            pieces.append(tok)
+    return "".join(pieces).strip(" ")
+
+
+def _safe_marker_side(words: List[str]) -> str:
+    joined = " ".join(words).strip()
+    if not joined:
+        return DUAL_EMPTY_SIDE
+    return joined.replace("|", "¦").replace("⟦", "[").replace("⟧", "]")
+
+
+def build_dual_diff_marker(evren_side: str, gemini_side: str) -> str:
+    return f"⟦EVREN: {evren_side} | GEMINI: {gemini_side}⟧"
+
+
+def compare_arabic_ocr_texts(evren_text: str, gemini_text: str) -> Dict[str, Any]:
+    """İki motorun Arapça çıktısını kelime düzeyinde karşılaştırır.
+
+    - Harekeler, keşîde, noktalama ve boşluk farkları ihtilaf SAYILMAZ; ayrı sayaçlarda raporlanır.
+    - Yalnızca gerçek harf/kelime ayrılıkları `⟦EVREN: kelime1 | GEMINI: kelime2⟧` ile EVREN metni
+      üzerine işaretlenerek `merged_text` döndürülür.
+    """
+    a_tokens = _tokenize_for_diff(evren_text)
+    b_tokens = _tokenize_for_diff(gemini_text)
+    a_pos = [i for i, t in enumerate(a_tokens) if t != "\n" and _token_compare_key(t)]
+    b_pos = [i for i, t in enumerate(b_tokens) if t != "\n" and _token_compare_key(t)]
+    a_keys = [_token_compare_key(a_tokens[i]) for i in a_pos]
+    b_keys = [_token_compare_key(b_tokens[i]) for i in b_pos]
+
+    matcher = difflib.SequenceMatcher(None, a_keys, b_keys, autojunk=False)
+    conflicts: List[Dict[str, Any]] = []
+    replace_at: Dict[int, Optional[str]] = {}
+    insert_before: Dict[int, List[str]] = {}
+    tashkeel_only = 0
+    tatweel_only = 0
+    punctuation_only = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for off in range(i2 - i1):
+                raw_a = a_tokens[a_pos[i1 + off]]
+                raw_b = b_tokens[b_pos[j1 + off]]
+                if raw_a == raw_b:
+                    continue
+                na = unicodedata.normalize("NFKC", raw_a)
+                nb = unicodedata.normalize("NFKC", raw_b)
+                strip_a = _AR_TASHKEEL_RE.sub("", na)
+                strip_b = _AR_TASHKEEL_RE.sub("", nb)
+                if strip_a == strip_b:
+                    tashkeel_only += 1
+                elif strip_a.replace(_AR_TATWEEL, "") == strip_b.replace(_AR_TATWEEL, ""):
+                    tatweel_only += 1
+                else:
+                    punctuation_only += 1
+            continue
+
+        a_words = [a_tokens[a_pos[k]] for k in range(i1, i2)]
+        b_words = [b_tokens[b_pos[k]] for k in range(j1, j2)]
+        marker = build_dual_diff_marker(_safe_marker_side(a_words), _safe_marker_side(b_words))
+        conflicts.append(
+            {
+                "index": len(conflicts),
+                "kind": tag,
+                "evren": " ".join(a_words),
+                "gemini": " ".join(b_words),
+            }
+        )
+        if i2 > i1:
+            replace_at[a_pos[i1]] = marker
+            for k in range(i1 + 1, i2):
+                replace_at[a_pos[k]] = None
+        else:
+            anchor = a_pos[i1] if i1 < len(a_pos) else len(a_tokens)
+            insert_before.setdefault(anchor, []).append(marker)
+
+    if conflicts:
+        merged: List[str] = []
+        for pos, tok in enumerate(a_tokens):
+            if pos in insert_before:
+                merged.extend(insert_before[pos])
+            if pos in replace_at:
+                repl = replace_at[pos]
+                if repl is not None:
+                    merged.append(repl)
+                continue
+            merged.append(tok)
+        if len(a_tokens) in insert_before:
+            merged.extend(insert_before[len(a_tokens)])
+        merged_text = _join_diff_tokens(merged)
+    else:
+        merged_text = evren_text or ""
+
+    a_raw = evren_text or ""
+    b_raw = gemini_text or ""
+    return {
+        "conflicts": conflicts,
+        "conflict_count": len(conflicts),
+        "merged_text": merged_text,
+        "similarity": round(matcher.ratio(), 4) if (a_keys or b_keys) else 1.0,
+        "tashkeel_only_diffs": tashkeel_only,
+        "tatweel_only_diffs": tatweel_only,
+        "punctuation_only_diffs": punctuation_only,
+        "whitespace_only": a_raw != b_raw and a_raw.split() == b_raw.split(),
+        "evren_word_count": len(a_keys),
+        "gemini_word_count": len(b_keys),
+    }
+
+
+def list_dual_diff_markers(text: str) -> List[Dict[str, Any]]:
+    """Metindeki `⟦EVREN: … | GEMINI: …⟧` işaretlerini sırasıyla listeler."""
+    return [
+        {"index": i, "evren": m.group(1), "gemini": m.group(2), "raw": m.group(0)}
+        for i, m in enumerate(DUAL_DIFF_MARKER_RE.finditer(text or ""))
+    ]
+
+
+def resolve_dual_diff_marker(text: str, marker_index: Optional[int], choice: str) -> str:
+    """`marker_index`. işareti (None ise tümünü) seçilen motorun okumasıyla değiştirir."""
+    counter = [-1]
+    pick_evren = str(choice).strip().lower().startswith("e")
+
+    def _repl(match: "re.Match[str]") -> str:
+        counter[0] += 1
+        if marker_index is not None and counter[0] != int(marker_index):
+            return match.group(0)
+        chosen = (match.group(1) if pick_evren else match.group(2)).strip()
+        return "" if chosen == DUAL_EMPTY_SIDE else chosen
+
+    updated = DUAL_DIFF_MARKER_RE.sub(_repl, text or "")
+    updated = re.sub(r"[ \t]{2,}", " ", updated)
+    updated = re.sub(r"[ \t]+\n", "\n", updated)
+    return updated
 
 
 def render_pdf_page_png(
@@ -1184,9 +1669,20 @@ class SmartConverter:
         self,
         quota_guard: QuotaGuard,
         gemini_api_key: Optional[str] = None,
+        evren_api_keys: Optional[Any] = None,
     ) -> None:
         self.quota_guard = quota_guard
-        self.gemini_api_key = (gemini_api_key or os.getenv("GEMINI_API_KEY") or "").strip()
+        # Gemini ve EVREN alanları alt alta / virgülle ayrılmış çoklu anahtar kabul eder
+        self.gemini_api_keys: List[str] = parse_api_key_list(
+            gemini_api_key if gemini_api_key else os.getenv("GEMINI_API_KEY", "")
+        )
+        self.gemini_api_key = self.gemini_api_keys[0] if self.gemini_api_keys else ""
+        self.evren_api_keys: List[str] = parse_api_key_list(
+            evren_api_keys if evren_api_keys else os.getenv("EVREN_API_KEY", "")
+        )
+        self._tls = threading.local()
+        self._evren_reasoning_unsupported = False
+        self._gemini_plain_cfg = False
 
     def _get_genai_client(self) -> Any:
         if not self.gemini_api_key:
@@ -1569,14 +2065,93 @@ class SmartConverter:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         return ckpt_dir
 
-    def _get_checkpoint_paths(self, pdf_bytes: bytes) -> Tuple[str, Path, Path]:
+    def _get_checkpoint_paths(
+        self, pdf_bytes: bytes, engine_tag: str = ""
+    ) -> Tuple[str, Path, Path]:
+        """Ana (`""`) veya motor bazlı (`"evren"`, `"gemini"`) checkpoint dosya yollarını döndürür."""
         sha_short = hashlib.sha256(pdf_bytes).hexdigest()[:24]
         ckpt_dir = self._get_checkpoint_dir()
+        suffix = f"_{engine_tag}" if engine_tag else ""
         return (
             sha_short,
-            ckpt_dir / f"ocr_ckpt_{sha_short}.json",
-            ckpt_dir / f"ocr_partial_{sha_short}.md",
+            ckpt_dir / f"ocr_ckpt_{sha_short}{suffix}.json",
+            ckpt_dir / f"ocr_partial_{sha_short}{suffix}.md",
         )
+
+    def _load_checkpoint_pages(
+        self, pdf_bytes: bytes, engine_tag: str = "", engine_filter: Optional[str] = None
+    ) -> Dict[int, Dict[str, Any]]:
+        """Checkpoint dosyasındaki geçerli (zaman aşımı olmayan) sayfaları okur.
+        `engine_filter`: `"evren"` yalnız EVREN okumaları, `"gemini"` Gemini/eski kayıtlar, `None` hepsi.
+        """
+        _, ckpt_json_path, _ = self._get_checkpoint_paths(pdf_bytes, engine_tag)
+        loaded: Dict[int, Dict[str, Any]] = {}
+        if not ckpt_json_path.exists():
+            return loaded
+        try:
+            data = json.loads(ckpt_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return loaded
+        pages_map = data.get("pages", {}) if isinstance(data, dict) else {}
+        if not isinstance(pages_map, dict):
+            return loaded
+        for k_str, val in pages_map.items():
+            if not str(k_str).isdigit() or not isinstance(val, dict):
+                continue
+            md_saved = (val.get("markdown") or "").strip()
+            if not md_saved or val.get("timed_out"):
+                continue
+            engine_name = str(val.get("engine") or "")
+            low_engine = engine_name.lower()
+            if engine_filter == "evren" and "evren" not in low_engine:
+                continue
+            if engine_filter == "gemini" and low_engine and "gemini" not in low_engine:
+                continue
+            loaded[int(k_str)] = {
+                "markdown": md_saved,
+                "timed_out": False,
+                "engine": engine_name,
+            }
+        return loaded
+
+    def get_engine_checkpoint_summary(
+        self,
+        pdf_bytes: bytes,
+        start_page: int = 1,
+        end_page: Optional[int] = None,
+        engine_key: str = "gemini",
+    ) -> Dict[str, Any]:
+        """Seçilen motor (`gemini`, `evren`, `dual`) için diskte hazır sayfa sayısını özetler."""
+        s_p = max(1, int(start_page or 1))
+        e_p = int(end_page) if end_page else 10**7
+
+        def _count(specs: List[Tuple[str, Optional[str]]]) -> int:
+            merged: Dict[int, Dict[str, Any]] = {}
+            for tag, flt in reversed(specs):
+                merged.update(self._load_checkpoint_pages(pdf_bytes, tag, flt))
+            return sum(1 for p in merged if s_p <= p <= e_p)
+
+        if engine_key == "evren":
+            n_ev = _count(EVREN_FAST_SEED_SPECS)
+            return {
+                "has_checkpoint": n_ev > 0,
+                "saved_pages_in_range": n_ev,
+                "detail": f"{n_ev} sayfa (EVREN + önceki kayıt)",
+            }
+        if engine_key == "dual":
+            n_ev = _count(DUAL_EVREN_SEED_SPECS)
+            n_gm = _count(DUAL_GEMINI_SEED_SPECS)
+            return {
+                "has_checkpoint": (n_ev + n_gm) > 0,
+                "saved_pages_in_range": min(n_ev, n_gm),
+                "detail": f"EVREN {n_ev} · GEMINI {n_gm} sayfa",
+            }
+        n_main = _count([("", None)])
+        return {
+            "has_checkpoint": n_main > 0,
+            "saved_pages_in_range": n_main,
+            "detail": f"{n_main} sayfa",
+        }
 
     def get_ocr_checkpoint_status(
         self, pdf_bytes: bytes, start_page: int = 1, end_page: Optional[int] = None
@@ -1611,15 +2186,19 @@ class SmartConverter:
         except Exception:
             return {"has_checkpoint": False, "saved_pages_in_range": 0, "checkpoint_path": str(ckpt_json_path)}
 
-    def clear_ocr_checkpoint(self, pdf_bytes: bytes) -> None:
-        """Belirtilen PDF için kayıtlı geçici OCR checkpoint dosyalarını temizler."""
-        _, ckpt_json_path, partial_md_path = self._get_checkpoint_paths(pdf_bytes)
-        for p in (ckpt_json_path, partial_md_path):
-            if p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+    def clear_ocr_checkpoint(
+        self, pdf_bytes: bytes, engine_tags: Optional[Tuple[str, ...]] = None
+    ) -> None:
+        """Belirtilen PDF için ana ve motor bazlı (EVREN / Gemini) checkpoint dosyalarını temizler."""
+        tags = engine_tags if engine_tags is not None else ("", "evren", "gemini")
+        for tag in tags:
+            _, ckpt_json_path, partial_md_path = self._get_checkpoint_paths(pdf_bytes, tag)
+            for p in (ckpt_json_path, partial_md_path):
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
 
     def _save_ocr_checkpoint_atomic(
         self,
@@ -1635,6 +2214,7 @@ class SmartConverter:
             str(p_no): {
                 "markdown": info["markdown"],
                 "timed_out": bool(info.get("timed_out", False)),
+                **({"engine": str(info["engine"])} if info.get("engine") else {}),
             }
             for p_no, info in sorted(pages_dict.items())
         }
@@ -1751,6 +2331,7 @@ class SmartConverter:
                             completed_pages_map[p_int] = {
                                 "markdown": md_saved,
                                 "timed_out": False,
+                                **({"engine": str(val["engine"])} if val.get("engine") else {}),
                             }
             except Exception:
                 completed_pages_map = {}
@@ -2124,7 +2705,7 @@ class SmartConverter:
             and timeout_pages_count == 0
             and len(pages) == total_selected
         ):
-            self.clear_ocr_checkpoint(pdf_bytes)
+            self.clear_ocr_checkpoint(pdf_bytes, engine_tags=("",))
 
         total_out_tokens = total_candidates_tokens + total_thoughts_tokens
         total_cost = calculate_gemini_cost_usd(
@@ -2150,5 +2731,799 @@ class SmartConverter:
             "pages_per_sec": round(fresh_done_count / total_elapsed, 2) if fresh_done_count else 0.0,
             "rate_limit_429_count": rate_limit_429_count,
             "stopped_due_to_quota": stopped_due_to_quota,
+            "suspicious_summary": find_suspicious_items(pages),
+        }
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # EVREN LLM API (KARTSIZ) + ÜCRETSİZ GEMİNİ ANAHTAR HAVUZU OKUYUCULARI
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _thread_cache(self, name: str) -> Dict[str, Any]:
+        cache = getattr(self._tls, name, None)
+        if cache is None:
+            cache = {}
+            setattr(self._tls, name, cache)
+        return cache
+
+    def _get_evren_client(self, api_key: str) -> Any:
+        """Her worker thread'e ve anahtara özel kalıcı OpenAI uyumlu EVREN istemcisi (60 sn timeout)."""
+        cache = self._thread_cache("evren_clients")
+        client = cache.get(api_key)
+        if client is None:
+            from openai import OpenAI
+
+            client = OpenAI(
+                api_key=api_key,
+                base_url=EVREN_API_BASE_URL,
+                timeout=EVREN_HTTP_TIMEOUT_SEC,
+                max_retries=0,
+            )
+            cache[api_key] = client
+        return client
+
+    def _get_gemini_pool_client(self, api_key: str) -> Any:
+        """Her worker thread'e ve anahtara özel kalıcı 45 sn timeout'lu `genai.Client`."""
+        cache = self._thread_cache("gemini_clients")
+        client = cache.get(api_key)
+        if client is None:
+            from google import genai
+
+            client = genai.Client(
+                api_key=api_key, http_options={"timeout": OCR_HTTP_TIMEOUT_MS}
+            )
+            cache[api_key] = client
+        return client
+
+    def _evren_ocr_once(
+        self, api_key: str, model: str, page_num: int, jpeg_bytes: bytes
+    ) -> Dict[str, Any]:
+        """Tek bir sayfayı EVREN üzerinde `reasoning_effort="none"` ve
+        `extra_body={"evren_tools": False}` ile okur. `reasoning_effort` desteklenmezse otomatik çıkarır.
+        """
+        client = self._get_evren_client(api_key)
+        b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": STRICT_OCR_TRANSCRIBE_PROMPT.format(page=page_num)},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                    },
+                ],
+            }
+        ]
+        request: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "extra_body": {"evren_tools": False},
+        }
+        if not self._evren_reasoning_unsupported:
+            request["reasoning_effort"] = "none"
+
+        t0 = time.perf_counter()
+        try:
+            response = client.chat.completions.create(**request)
+        except TypeError:
+            # Eski SDK `reasoning_effort` parametresini tanımıyorsa parametresiz devam et
+            self._evren_reasoning_unsupported = True
+            request.pop("reasoning_effort", None)
+            response = client.chat.completions.create(**request)
+        except Exception as exc:
+            if "reasoning_effort" in request and (
+                "reasoning" in str(exc).lower() or classify_api_error(exc) == "param"
+            ):
+                self._evren_reasoning_unsupported = True
+                request.pop("reasoning_effort", None)
+                response = client.chat.completions.create(**request)
+            else:
+                raise
+        latency = time.perf_counter() - t0
+
+        text = ""
+        try:
+            content = response.choices[0].message.content
+            if isinstance(content, list):
+                text = "".join(
+                    str(part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "") or "")
+                    for part in content
+                )
+            else:
+                text = str(content or "")
+        except Exception:
+            text = ""
+        usage = getattr(response, "usage", None)
+        return {
+            "markdown": _strip_code_fences(text),
+            "api_latency_sec": latency,
+            "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
+            "candidates_tokens": int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0,
+        }
+
+    def _read_page_with_gemini_pool(
+        self, page_num: int, jpeg_bytes: bytes, gemini_pool: ApiKeyPool
+    ) -> Dict[str, Any]:
+        """Sayfayı ücretsiz Gemini anahtar havuzuyla (`gemini-2.5-flash`) okur; dakikalık limitte
+        anahtarı beklemeye alır, kredi/günlük kota bitince sıradaki anahtara geçer.
+        """
+        from google.genai import types
+
+        thinking_cfg: Any = None
+        try:
+            _, thinking_cfg = self._resolve_ocr_model_and_config(types)
+        except Exception:
+            thinking_cfg = None
+        plain_cfg = types.GenerateContentConfig(
+            system_instruction=MUKABELE_SYSTEM_PROMPT,
+            temperature=0.0,
+        )
+        parts = [
+            types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+            STRICT_OCR_TRANSCRIBE_PROMPT.format(page=page_num),
+        ]
+
+        last_detail = ""
+        waits = 0
+        transient_tries = 0
+        for _ in range(40):
+            key, wait_s = gemini_pool.acquire()
+            if key is None:
+                if wait_s < 0 or waits >= 6:
+                    break
+                waits += 1
+                time.sleep(min(wait_s, KEY_COOLDOWN_SEC + 2.0))
+                continue
+
+            client = self._get_gemini_pool_client(key)
+            cfg = plain_cfg if (self._gemini_plain_cfg or thinking_cfg is None) else thinking_cfg
+            t0 = time.perf_counter()
+            try:
+                response = client.models.generate_content(
+                    model=GEMINI_OCR_MODEL, contents=parts, config=cfg
+                )
+            except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                last_detail = detail
+                kind = classify_api_error(exc)
+                if kind == "param" and cfg is not plain_cfg:
+                    self._gemini_plain_cfg = True
+                    continue
+                if kind in ("exhausted", "auth", "terms"):
+                    gemini_pool.mark_exhausted(key, detail)
+                    continue
+                if kind == "cooldown":
+                    gemini_pool.mark_cooldown(key, KEY_COOLDOWN_SEC, detail)
+                    continue
+                if kind == "transient" and transient_tries < 3:
+                    transient_tries += 1
+                    time.sleep(1.5 * transient_tries)
+                    continue
+                raise
+
+            usage = getattr(response, "usage_metadata", None)
+            return {
+                "page_number": page_num,
+                "markdown": _strip_code_fences(getattr(response, "text", "") or ""),
+                "api_latency_sec": time.perf_counter() - t0,
+                "prompt_tokens": int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0,
+                "candidates_tokens": int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0,
+                "jpeg_bytes_len": len(jpeg_bytes),
+                "engine": f"Gemini/{GEMINI_OCR_MODEL}",
+                "key_label": f"Gemini {mask_api_key(key)}",
+            }
+
+        raise OcrKeysExhaustedError(
+            f"Sayfa {page_num}: Gemini anahtar havuzu tükendi veya yanıt vermedi. "
+            f"Son hata: {last_detail or '-'} | {gemini_pool.status_summary()}"
+        )
+
+    def _read_page_with_evren_failover(
+        self,
+        page_num: int,
+        jpeg_bytes: bytes,
+        model: str,
+        evren_pool: ApiKeyPool,
+        gemini_pool: Optional[ApiKeyPool],
+    ) -> Dict[str, Any]:
+        """Sayfayı EVREN ile okur. Anahtarın kredisi/limiti biterse sıradaki EVREN anahtarına,
+        tüm EVREN anahtarları tükenirse otomatik olarak ücretsiz Gemini havuzuna geçer.
+        """
+        last_detail = ""
+        waits = 0
+        transient_tries = 0
+        terms_retry: Dict[str, int] = {}
+        for _ in range(40):
+            key, wait_s = evren_pool.acquire()
+            if key is None:
+                if wait_s < 0 or waits >= 4:
+                    break
+                waits += 1
+                time.sleep(min(wait_s, KEY_COOLDOWN_SEC + 2.0))
+                continue
+
+            accept_evren_terms(key)
+            try:
+                res = self._evren_ocr_once(key, model, page_num, jpeg_bytes)
+            except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                last_detail = detail
+                kind = classify_api_error(exc)
+                if kind == "terms" and terms_retry.get(key, 0) < 1:
+                    terms_retry[key] = terms_retry.get(key, 0) + 1
+                    forget_evren_terms(key)
+                    continue
+                if kind in ("exhausted", "auth", "terms"):
+                    evren_pool.mark_exhausted(key, detail)
+                    continue
+                if kind == "cooldown":
+                    evren_pool.mark_cooldown(key, KEY_COOLDOWN_SEC, detail)
+                    continue
+                if kind == "transient" and transient_tries < 3:
+                    transient_tries += 1
+                    time.sleep(1.5 * transient_tries)
+                    continue
+                raise
+
+            res.update(
+                {
+                    "page_number": page_num,
+                    "jpeg_bytes_len": len(jpeg_bytes),
+                    "engine": f"EVREN/{model}",
+                    "key_label": f"EVREN {mask_api_key(key)}",
+                }
+            )
+            return res
+
+        if gemini_pool is not None and len(gemini_pool) > 0:
+            evren_pool.note_once(
+                "evren_to_gemini",
+                (
+                    "EVREN anahtarları tükendi/limitte → ücretsiz Gemini havuzuna geçildi"
+                    + (f" (son EVREN hatası: {last_detail[:160]})" if last_detail else "")
+                    if len(evren_pool) > 0
+                    else "EVREN anahtarı tanımlı değil → ücretsiz Gemini havuzu kullanılıyor"
+                ),
+            )
+            res = self._read_page_with_gemini_pool(page_num, jpeg_bytes, gemini_pool)
+            res["engine"] = "Gemini (EVREN yedeği)"
+            res["evren_fallback"] = True
+            return res
+
+        raise OcrKeysExhaustedError(
+            f"Sayfa {page_num}: Tüm EVREN anahtarları tükendi/kullanılamıyor ve yedek Gemini anahtarı yok. "
+            f"Son hata: {last_detail or '-'} | {evren_pool.status_summary()}"
+        )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # ORTAK ÇOK MOTORLU SAYFA OKUMA HAVUZU (32'li ANA-THREAD JPEG GRUBU + as_completed)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _run_multi_track_page_ocr(
+        self,
+        pdf_bytes: bytes,
+        start_page: int,
+        end_page: Optional[int],
+        filename: str,
+        tracks: List[Dict[str, Any]],
+        dpi: int,
+        use_checkpoint: bool,
+        progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]],
+    ) -> Dict[str, Any]:
+        """Bir veya iki motoru (EVREN / Gemini) aynı sayfalar üzerinde paralel çalıştırır.
+
+        - `fitz` yalnızca ana thread'de; sayfalar 32'li gruplarda 150 DPI Gri-JPEG (q=80) üretilir.
+        - Her motorun kendi `ThreadPoolExecutor`'ı vardır; tamamlanan sayfalar `as_completed` ile toplanır.
+        - Her motorun çıktısı kendi checkpoint önbelleğinde tutulur; var olan sayfalar atlanır.
+        - Her 16 yeni sayfada ve her grup sonunda checkpoint diske yazılır.
+        """
+        probe_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            total_doc_pages = len(probe_doc)
+        finally:
+            probe_doc.close()
+
+        s_page = max(1, int(start_page or 1))
+        e_page = min(total_doc_pages, int(end_page or total_doc_pages))
+        if s_page > e_page:
+            raise ValueError("Başlangıç sayfası bitiş sayfasından büyük olamaz.")
+        target = list(range(s_page, e_page + 1))
+        target_set = set(target)
+        total_selected = len(target)
+        sha_short, _, _ = self._get_checkpoint_paths(pdf_bytes)
+        try:
+            initial_status = self.quota_guard.get_status()
+        except Exception:
+            initial_status = {}
+
+        for tr in tracks:
+            done: Dict[int, Dict[str, Any]] = {}
+            if use_checkpoint:
+                # Listede önce gelen önbellek önceliklidir (sonrakiler önce yüklenip üzerine yazılır)
+                for tag, flt in reversed(tr["seed_specs"]):
+                    for p_no, info in self._load_checkpoint_pages(pdf_bytes, tag, flt).items():
+                        if p_no in target_set:
+                            done[p_no] = info
+            tr.update(
+                {
+                    "done": done,
+                    "resumed": len(done),
+                    "pending": [p for p in target if p not in done],
+                    "fresh": 0,
+                    "unflushed": 0,
+                    "timeouts": 0,
+                    "consec_err": 0,
+                    "fallback_pages": 0,
+                    "in_tok": 0,
+                    "out_tok": 0,
+                    "latencies": collections.deque(maxlen=20),
+                }
+            )
+
+        union_pending = sorted({p for tr in tracks for p in tr["pending"]})
+        stats: Dict[str, Any] = {"jpeg_bytes": 0, "jpeg_count": 0, "last_error": ""}
+        t_start = time.perf_counter()
+
+        def _matches_filter(info: Dict[str, Any], flt: Optional[str]) -> bool:
+            eng = str(info.get("engine") or "").lower()
+            if flt == "evren":
+                return "evren" in eng
+            if flt == "gemini":
+                return (not eng) or ("gemini" in eng)
+            return True
+
+        def _flush(tr: Dict[str, Any]) -> None:
+            if use_checkpoint:
+                for tag, flt in tr["save_specs"]:
+                    subset = {p: i for p, i in tr["done"].items() if _matches_filter(i, flt)}
+                    if not subset:
+                        continue
+                    _, ck_json, ck_md = self._get_checkpoint_paths(pdf_bytes, tag)
+                    try:
+                        self._save_ocr_checkpoint_atomic(
+                            ckpt_json_path=ck_json,
+                            partial_md_path=ck_md,
+                            filename=filename,
+                            sha_short=sha_short,
+                            dpi=dpi,
+                            pages_dict=subset,
+                        )
+                    except Exception as exc:
+                        stats["last_error"] = (
+                            f"Checkpoint yazılamadı ({tag or 'ana'}): {type(exc).__name__}: {exc}"
+                        )
+            tr["unflushed"] = 0
+
+        def _unique_pools() -> List[ApiKeyPool]:
+            pools: List[ApiKeyPool] = []
+            for tr in tracks:
+                for pool in tr.get("pools", ()):
+                    if all(pool is not existing for existing in pools):
+                        pools.append(pool)
+            return pools
+
+        def _collect_events() -> List[str]:
+            events: List[str] = []
+            for pool in _unique_pools():
+                events.extend(pool.events_snapshot())
+            return events
+
+        def _emit(last_page_no: int) -> None:
+            if not progress_callback:
+                return
+            elapsed = max(0.001, time.perf_counter() - t_start)
+            fresh_total = sum(tr["fresh"] for tr in tracks)
+            lat_all = [x for tr in tracks for x in tr["latencies"]]
+            done_all = sum(1 for p in target if all(p in tr["done"] for tr in tracks))
+            progress_callback(
+                done_all,
+                total_selected,
+                last_page_no,
+                {
+                    "cost_usd": 0.0,
+                    "running_cost_usd": 0.0,
+                    "is_free_engine": True,
+                    "pages_per_sec": round(fresh_total / max(1, len(tracks)) / elapsed, 2),
+                    "avg_api_latency_16_sec": round(sum(lat_all) / len(lat_all), 2) if lat_all else 0.0,
+                    "rate_limit_429_count": sum(p.cooldown_count for p in _unique_pools()),
+                    "avg_jpeg_kb": round(
+                        (stats["jpeg_bytes"] / max(1, stats["jpeg_count"])) / 1024.0, 1
+                    )
+                    if stats["jpeg_count"]
+                    else 0.0,
+                    "resumed_from_checkpoint": min(tr["resumed"] for tr in tracks),
+                    "timeout_count": sum(tr["timeouts"] for tr in tracks),
+                    "last_error": stats["last_error"],
+                    "engine_events": _collect_events()[-6:],
+                    "track_status": {
+                        tr["tag"]: {
+                            "label": tr["label"],
+                            "done": len(tr["done"]),
+                            "total": total_selected,
+                            "fallback": tr["fallback_pages"],
+                        }
+                        for tr in tracks
+                    },
+                    "status": initial_status,
+                },
+            )
+
+        def _record(tr: Dict[str, Any], res: Dict[str, Any]) -> None:
+            p_no = int(res["page_number"])
+            md_txt = (res.get("markdown") or "").strip() or f"[Sayfa {p_no} boş metin]"
+            tr["done"][p_no] = {
+                "markdown": md_txt,
+                "timed_out": False,
+                "engine": str(res.get("engine") or tr["label"]),
+            }
+            tr["fresh"] += 1
+            tr["unflushed"] += 1
+            tr["consec_err"] = 0
+            tr["latencies"].append(float(res.get("api_latency_sec", 0.0) or 0.0))
+            tr["in_tok"] += int(res.get("prompt_tokens", 0) or 0)
+            tr["out_tok"] += int(res.get("candidates_tokens", 0) or 0)
+            if res.get("evren_fallback"):
+                tr["fallback_pages"] += 1
+            _emit(p_no)
+            if tr["unflushed"] >= OCR_CHECKPOINT_INTERVAL:
+                _flush(tr)
+
+        if progress_callback and any(tr["resumed"] for tr in tracks):
+            _emit(target[0])
+
+        executors: Dict[str, concurrent.futures.ThreadPoolExecutor] = {
+            tr["tag"]: concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, min(int(tr.get("workers") or 1), 32))
+            )
+            for tr in tracks
+            if tr["pending"]
+        }
+        try:
+            probe_pending = True
+            for group_offset in range(0, len(union_pending), OCR_BATCH_GROUP_SIZE):
+                group = union_pending[group_offset : group_offset + OCR_BATCH_GROUP_SIZE]
+
+                # 1) ANA THREAD: 32 sayfayı 150 DPI Gri-JPEG (q=80) baytlarına çevir (`fitz` thread'e girmez)
+                jpegs: Dict[int, bytes] = {}
+                doc_grp = fitz.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    for p_no in group:
+                        jpg_bytes = self._render_page_grayscale_jpeg(
+                            doc_grp[p_no - 1], dpi=dpi, jpg_quality=OCR_JPEG_QUALITY
+                        )
+                        jpegs[p_no] = jpg_bytes
+                        stats["jpeg_bytes"] += len(jpg_bytes)
+                        stats["jpeg_count"] += 1
+                finally:
+                    doc_grp.close()
+                _emit(group[0])
+
+                # 2) CANLI TEŞHİS: Her motorun ilk yeni sayfası önce tek başına denenir; API/parametre
+                #    hatası varsa tam metniyle anında kullanıcıya gösterilir.
+                if probe_pending:
+                    probe_pending = False
+                    probes: List[Tuple[Dict[str, Any], int, concurrent.futures.Future[Dict[str, Any]]]] = []
+                    for tr in tracks:
+                        cand = next((p for p in group if p not in tr["done"]), None)
+                        if cand is not None and tr["tag"] in executors:
+                            probes.append(
+                                (tr, cand, executors[tr["tag"]].submit(tr["reader"], cand, jpegs[cand]))
+                            )
+                    for tr, cand, probe_fut in probes:
+                        try:
+                            probe_res = probe_fut.result(timeout=OCR_PROBE_TIMEOUT_SEC)
+                        except concurrent.futures.TimeoutError as exc:
+                            stats["last_error"] = (
+                                f"{tr['label']} ilk sayfa (s.{cand}) {OCR_PROBE_TIMEOUT_SEC:.0f} sn içinde yanıt vermedi."
+                            )
+                            _emit(cand)
+                            raise RuntimeError(
+                                f"{tr['label']} OCR ilk sayfa (s.{cand}) {OCR_PROBE_TIMEOUT_SEC:.0f} sn içinde yanıt vermedi. "
+                                "Ağ bağlantısını ve API anahtarlarını kontrol edin."
+                            ) from exc
+                        except Exception as exc:
+                            detail = f"{type(exc).__name__}: {exc}"
+                            stats["last_error"] = detail
+                            _emit(cand)
+                            raise RuntimeError(
+                                f"{tr['label']} OCR Başlangıç / API Hatası (Sayfa {cand}, Model: {tr['model_label']}): {detail}"
+                            ) from exc
+                        _record(tr, probe_res)
+
+                # 3) Gruptaki kalan sayfaları her motorun kendi havuzuna gönder ve `as_completed` ile topla
+                fut_map: Dict[concurrent.futures.Future[Dict[str, Any]], Tuple[Dict[str, Any], int]] = {}
+                for tr in tracks:
+                    if tr["tag"] not in executors:
+                        continue
+                    for p_no in group:
+                        if p_no not in tr["done"]:
+                            fut = executors[tr["tag"]].submit(tr["reader"], p_no, jpegs[p_no])
+                            fut_map[fut] = (tr, p_no)
+
+                for fut in concurrent.futures.as_completed(fut_map):
+                    tr, p_no = fut_map[fut]
+                    try:
+                        res = fut.result()
+                    except OcrKeysExhaustedError as exc:
+                        stats["last_error"] = str(exc)
+                        for other in fut_map:
+                            other.cancel()
+                        _emit(p_no)
+                        raise
+                    except Exception as exc:
+                        detail = f"{type(exc).__name__}: {exc}"
+                        stats["last_error"] = f"{tr['label']} s.{p_no}: {detail}"
+                        tr["timeouts"] += 1
+                        tr["consec_err"] += 1
+                        tr["done"][p_no] = {
+                            "markdown": f"[Sayfa {p_no} OCR hatası - tekrar denenecek]",
+                            "timed_out": True,
+                            "engine": tr["label"],
+                        }
+                        _emit(p_no)
+                        if tr["consec_err"] >= OCR_MAX_CONSECUTIVE_PAGE_ERRORS:
+                            for other in fut_map:
+                                other.cancel()
+                            raise RuntimeError(
+                                f"{tr['label']} motorunda art arda {tr['consec_err']} sayfa hata verdi; işlem durduruldu. "
+                                f"Son hata (s.{p_no}): {detail}"
+                            ) from exc
+                        continue
+                    _record(tr, res)
+
+                jpegs.clear()
+                for tr in tracks:
+                    if tr["unflushed"]:
+                        _flush(tr)
+        finally:
+            for ex in executors.values():
+                ex.shutdown(wait=False, cancel_futures=True)
+            for tr in tracks:
+                if tr["unflushed"]:
+                    _flush(tr)
+
+        return {
+            "tracks": tracks,
+            "target": target,
+            "stats": stats,
+            "events": _collect_events(),
+            "elapsed_sec": round(max(0.001, time.perf_counter() - t_start), 2),
+            "cooldown_count": sum(p.cooldown_count for p in _unique_pools()),
+        }
+
+    def convert_scanned_pdf_with_evren(
+        self,
+        pdf_bytes: bytes,
+        start_page: int = 1,
+        end_page: Optional[int] = None,
+        filename: str = "",
+        model: str = EVREN_DEFAULT_MODEL,
+        max_workers: int = EVREN_DEFAULT_WORKERS,
+        dpi: int = OCR_RENDER_DPI,
+        use_checkpoint: bool = True,
+        progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """🚀 EVREN Hızlı Paralel OCR (`dots-ocr` / `deepseek-v4.1-flash` — kartsız).
+
+        8-10 paralel kanal, 150 DPI Gri-JPEG. Mevcut ana checkpoint'teki (ör. 104 sayfa) okumalar
+        korunur ve kaldığı sayfadan devam edilir; yeni sayfalar hem ana hem EVREN önbelleğine yazılır.
+        EVREN anahtarları tükenirse sayfalar otomatik olarak ücretsiz Gemini havuzuyla okunur.
+        """
+        if not self.evren_api_keys and not self.gemini_api_keys:
+            raise ValueError(
+                "EVREN OCR için sol menüdeki 'API & Bütçe' sekmesine en az bir EVREN (veya yedek Gemini) anahtarı girin."
+            )
+        model_name = (model or EVREN_DEFAULT_MODEL).strip() or EVREN_DEFAULT_MODEL
+        workers = max(1, min(int(max_workers or EVREN_DEFAULT_WORKERS), 10))
+        evren_pool = ApiKeyPool(self.evren_api_keys, "EVREN")
+        gemini_pool = ApiKeyPool(self.gemini_api_keys, "Gemini")
+
+        def _reader(p_no: int, jpg: bytes) -> Dict[str, Any]:
+            return self._read_page_with_evren_failover(p_no, jpg, model_name, evren_pool, gemini_pool)
+
+        run = self._run_multi_track_page_ocr(
+            pdf_bytes=pdf_bytes,
+            start_page=start_page,
+            end_page=end_page,
+            filename=filename,
+            tracks=[
+                {
+                    "tag": "evren",
+                    "label": "EVREN",
+                    "model_label": f"{model_name} (yedek: {GEMINI_OCR_MODEL})",
+                    "reader": _reader,
+                    "workers": workers,
+                    "seed_specs": EVREN_FAST_SEED_SPECS,
+                    "save_specs": EVREN_FAST_SAVE_SPECS,
+                    "pools": (evren_pool, gemini_pool),
+                }
+            ],
+            dpi=dpi,
+            use_checkpoint=use_checkpoint,
+            progress_callback=progress_callback,
+        )
+        tr = run["tracks"][0]
+        pages = [
+            {"page_number": p_no, "markdown": tr["done"][p_no]["markdown"]}
+            for p_no in run["target"]
+            if p_no in tr["done"]
+        ]
+        fallback_note = f", Gemini yedeği: {tr['fallback_pages']} sayfa" if tr["fallback_pages"] else ""
+        return {
+            "pages": pages,
+            "method": (
+                f"EVREN {model_name} Paralel OCR ({dpi} DPI Gri-JPEG q={OCR_JPEG_QUALITY}, "
+                f"{workers} Kanal{fallback_note})"
+            ),
+            "is_cloud_ocr": True,
+            "total_cost_usd": 0.0,
+            "total_input_tokens": tr["in_tok"],
+            "total_output_tokens": tr["out_tok"],
+            "resumed_from_checkpoint": tr["resumed"],
+            "timeout_pages_count": tr["timeouts"],
+            "evren_fallback_pages": tr["fallback_pages"],
+            "key_events": run["events"],
+            "last_error": run["stats"]["last_error"],
+            "elapsed_sec": run["elapsed_sec"],
+            "pages_per_sec": round(tr["fresh"] / run["elapsed_sec"], 2) if tr["fresh"] else 0.0,
+            "rate_limit_429_count": run["cooldown_count"],
+            "stopped_due_to_quota": False,
+            "suspicious_summary": find_suspicious_items(pages),
+        }
+
+    def convert_scanned_pdf_dual(
+        self,
+        pdf_bytes: bytes,
+        start_page: int = 1,
+        end_page: Optional[int] = None,
+        filename: str = "",
+        evren_model: str = EVREN_DEFAULT_MODEL,
+        evren_workers: int = EVREN_DEFAULT_WORKERS,
+        gemini_workers: int = DUAL_GEMINI_FREE_WORKERS,
+        dpi: int = OCR_RENDER_DPI,
+        use_checkpoint: bool = True,
+        progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """⚖️ Çift Motorlu Mukabele: EVREN ve ücretsiz Gemini (`gemini-2.5-flash`) aynı sayfaları paralel okur.
+
+        Her motorun çıktısı ayrı önbellekte (`_evren` / `_gemini`) tutulur ve var olan sayfalar atlanır.
+        Sonuçta her sayfa için Arapça fark raporu çıkarılır; gerçek kelime ayrılıkları
+        `⟦EVREN: … | GEMINI: …⟧` ile işaretlenmiş birleşik metin döndürülür.
+        """
+        if not self.evren_api_keys:
+            raise ValueError("Çift motorlu mukabele için en az bir EVREN API anahtarı gerekir.")
+        if not self.gemini_api_keys:
+            raise ValueError("Çift motorlu mukabele için en az bir (ücretsiz) Gemini API anahtarı gerekir.")
+
+        model_name = (evren_model or EVREN_DEFAULT_MODEL).strip() or EVREN_DEFAULT_MODEL
+        ev_workers = max(1, min(int(evren_workers or EVREN_DEFAULT_WORKERS), 10))
+        gm_workers = max(1, min(int(gemini_workers or DUAL_GEMINI_FREE_WORKERS), 10))
+        evren_pool = ApiKeyPool(self.evren_api_keys, "EVREN")
+        gemini_pool = ApiKeyPool(self.gemini_api_keys, "Gemini")
+
+        def _evren_reader(p_no: int, jpg: bytes) -> Dict[str, Any]:
+            return self._read_page_with_evren_failover(p_no, jpg, model_name, evren_pool, gemini_pool)
+
+        def _gemini_reader(p_no: int, jpg: bytes) -> Dict[str, Any]:
+            return self._read_page_with_gemini_pool(p_no, jpg, gemini_pool)
+
+        run = self._run_multi_track_page_ocr(
+            pdf_bytes=pdf_bytes,
+            start_page=start_page,
+            end_page=end_page,
+            filename=filename,
+            tracks=[
+                {
+                    "tag": "evren",
+                    "label": "EVREN",
+                    "model_label": model_name,
+                    "reader": _evren_reader,
+                    "workers": ev_workers,
+                    "seed_specs": DUAL_EVREN_SEED_SPECS,
+                    "save_specs": [("evren", None)],
+                    "pools": (evren_pool, gemini_pool),
+                },
+                {
+                    "tag": "gemini",
+                    "label": "GEMINI",
+                    "model_label": GEMINI_OCR_MODEL,
+                    "reader": _gemini_reader,
+                    "workers": gm_workers,
+                    "seed_specs": DUAL_GEMINI_SEED_SPECS,
+                    "save_specs": [("gemini", None)],
+                    "pools": (gemini_pool,),
+                },
+            ],
+            dpi=dpi,
+            use_checkpoint=use_checkpoint,
+            progress_callback=progress_callback,
+        )
+
+        ev_track, gm_track = run["tracks"][0], run["tracks"][1]
+        pages: List[Dict[str, Any]] = []
+        dual_ocr: Dict[str, Dict[str, Any]] = {}
+        conflict_pages: List[int] = []
+        total_conflicts = 0
+        tashkeel_total = 0
+        tatweel_total = 0
+        punctuation_total = 0
+        compared_pages = 0
+
+        for p_no in run["target"]:
+            e_info = ev_track["done"].get(p_no)
+            g_info = gm_track["done"].get(p_no)
+            e_txt = e_info["markdown"] if (e_info and not e_info.get("timed_out")) else ""
+            g_txt = g_info["markdown"] if (g_info and not g_info.get("timed_out")) else ""
+            cmp_res: Optional[Dict[str, Any]] = None
+            single_source = ""
+            if e_txt and g_txt:
+                cmp_res = compare_arabic_ocr_texts(e_txt, g_txt)
+                compared_pages += 1
+                merged_txt = cmp_res["merged_text"] if cmp_res["conflict_count"] else e_txt
+            elif e_txt:
+                merged_txt, single_source = e_txt, "evren"
+            elif g_txt:
+                merged_txt, single_source = g_txt, "gemini"
+            else:
+                merged_txt = (
+                    (e_info or {}).get("markdown")
+                    or (g_info or {}).get("markdown")
+                    or f"[Sayfa {p_no} OCR hatası - tekrar denenecek]"
+                )
+            if (e_info or g_info) is None:
+                continue
+
+            pages.append({"page_number": p_no, "markdown": merged_txt})
+            conflict_cnt = int(cmp_res["conflict_count"]) if cmp_res else 0
+            if conflict_cnt:
+                conflict_pages.append(p_no)
+                total_conflicts += conflict_cnt
+            if cmp_res:
+                tashkeel_total += int(cmp_res["tashkeel_only_diffs"])
+                tatweel_total += int(cmp_res["tatweel_only_diffs"])
+                punctuation_total += int(cmp_res["punctuation_only_diffs"])
+            dual_ocr[str(p_no)] = {
+                "evren": (e_info or {}).get("markdown", ""),
+                "gemini": (g_info or {}).get("markdown", ""),
+                "evren_engine": (e_info or {}).get("engine", ""),
+                "gemini_engine": (g_info or {}).get("engine", ""),
+                "conflict_count": conflict_cnt,
+                "similarity": cmp_res["similarity"] if cmp_res else None,
+                "tashkeel_only_diffs": int(cmp_res["tashkeel_only_diffs"]) if cmp_res else 0,
+                "tatweel_only_diffs": int(cmp_res["tatweel_only_diffs"]) if cmp_res else 0,
+                "punctuation_only_diffs": int(cmp_res["punctuation_only_diffs"]) if cmp_res else 0,
+                "single_source": single_source,
+            }
+
+        fresh_total = ev_track["fresh"] + gm_track["fresh"]
+        return {
+            "pages": pages,
+            "method": (
+                f"Çift Motorlu Mukabele (EVREN {model_name} {ev_workers} kanal + Gemini {GEMINI_OCR_MODEL} "
+                f"{gm_workers} kanal, {dpi} DPI Gri-JPEG)"
+            ),
+            "is_cloud_ocr": True,
+            "total_cost_usd": 0.0,
+            "total_input_tokens": ev_track["in_tok"] + gm_track["in_tok"],
+            "total_output_tokens": ev_track["out_tok"] + gm_track["out_tok"],
+            "resumed_from_checkpoint": min(ev_track["resumed"], gm_track["resumed"]),
+            "timeout_pages_count": ev_track["timeouts"] + gm_track["timeouts"],
+            "evren_fallback_pages": ev_track["fallback_pages"],
+            "key_events": run["events"],
+            "last_error": run["stats"]["last_error"],
+            "elapsed_sec": run["elapsed_sec"],
+            "pages_per_sec": round(fresh_total / 2 / run["elapsed_sec"], 2) if fresh_total else 0.0,
+            "rate_limit_429_count": run["cooldown_count"],
+            "stopped_due_to_quota": False,
+            "dual_ocr": dual_ocr,
+            "dual_summary": {
+                "compared_pages": compared_pages,
+                "conflict_pages": conflict_pages,
+                "total_conflicts": total_conflicts,
+                "tashkeel_only_diffs": tashkeel_total,
+                "tatweel_only_diffs": tatweel_total,
+                "punctuation_only_diffs": punctuation_total,
+            },
             "suspicious_summary": find_suspicious_items(pages),
         }
