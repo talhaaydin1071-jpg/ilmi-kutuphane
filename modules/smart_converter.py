@@ -4009,6 +4009,14 @@ class SmartConverter:
                     raise
             raise last_err
 
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        total_pages = len(doc)
+        start_page = max(1, int(start_page or 1))
+        end_page = min(total_pages, int(end_page)) if end_page else total_pages
+        if start_page > end_page:
+            doc.close()
+            return ""
+
         results = {}
         done_count = 0
         total_in, total_out, rate_waits = 0, 0, 0
