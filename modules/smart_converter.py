@@ -4017,6 +4017,10 @@ class SmartConverter:
             doc.close()
             return ""
 
+        prompt_text = (
+            "Bu taranmis Arapca/Osmanlica kitap sayfasini eksiksiz, harekeleri ve dipnotlari "
+            "koruyarak temiz Markdown metnine cevir. Yorum ekleme, sadece sayfa metnini ver."
+        )
         results = {}
         done_count = 0
         total_in, total_out, rate_waits = 0, 0, 0
