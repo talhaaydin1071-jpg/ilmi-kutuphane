@@ -3908,3 +3908,169 @@ class SmartConverter:
                 "single_source": single_source,
             }
 
+    def convert_scanned_pdf_with_cloud_turbo(
+        self,
+        pdf_bytes: bytes,
+        start_page: int = 1,
+        end_page=None,
+        filename: str = "",
+        dpi: int = 150,
+        max_workers: int = 20,
+        chunk_size: int = 32,
+        use_checkpoint: bool = True,
+        model: str = "gemini-2.5-flash-lite",
+        progress_callback=None,
+        **kwargs,
+    ):
+        import os, time, threading, concurrent.futures
+        from collections.abc import Mapping
+        import fitz
+        from google import genai
+        from google.genai import types
+
+        gcp_key = os.environ.get("GCP_CLOUD_API_KEY", "").strip()
+        if not gcp_key:
+            try:
+                import streamlit as st
+                if "GCP_CLOUD_API_KEY" in st.secrets:
+                    gcp_key = str(st.secrets["GCP_CLOUD_API_KEY"]).strip()
+                else:
+                    for v in st.secrets.values():
+                        if isinstance(v, Mapping) and "GCP_CLOUD_API_KEY" in v:
+                            gcp_key = str(v["GCP_CLOUD_API_KEY"]).strip()
+                            break
+            except Exception:
+                pass
+        if not gcp_key:
+            raise RuntimeError("Streamlit Secrets icinde GCP_CLOUD_API_KEY bulunamadi!")
+
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        total_doc_pages = len(doc)
+        s_page = max(1, int(start_page or 1))
+        e_page = min(total_doc_pages, int(end_page or total_doc_pages))
+        pages_to_run = list(range(s_page, e_page + 1))
+        total_target = len(pages_to_run)
+
+        prompt_text = getattr(
+            self,
+            "OCR_PROMPT",
+            "Bu Arapca kitabin sayfasini eksiksiz ve harekelerine/dipnotlarina sadik kalarak temiz Markdown metnine cevir. Yorum ekleme, sadece sayfadaki metni ver.",
+        )
+
+        tls = threading.local()
+        def _get_vertex_client():
+            c = getattr(tls, "client", None)
+            if c is None:
+                c = genai.Client(vertexai=True, api_key=gcp_key, http_options={"timeout": 45000})
+                tls.client = c
+            return c
+
+        def _ocr_single(pno: int, img_bytes: bytes):
+            t0 = time.time()
+            last_err = None
+            for attempt in range(4):
+                try:
+                    client = _get_vertex_client()
+                    resp = client.models.generate_content(
+                        model=model,
+                        contents=[
+                            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                            prompt_text,
+                        ],
+                        config=types.GenerateContentConfig(temperature=0.1),
+                    )
+                    txt = (resp.text or "").strip()
+                    um = getattr(resp, "usage_metadata", None)
+                    in_tok = int(getattr(um, "prompt_token_count", 0) or 1200)
+                    out_tok = int(getattr(um, "candidates_token_count", 0) or max(1, len(txt) // 3))
+                    return pno, txt, in_tok, out_tok, time.time() - t0, 0
+                except Exception as exc:
+                    last_err = exc
+                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                        if "ai.studio" in str(exc).lower():
+                            raise
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    if attempt < 2:
+                        time.sleep(1.0)
+                        continue
+                    raise
+            raise last_err
+
+        results = {}
+        done_count = 0
+        total_in, total_out, rate_waits = 0, 0, 0
+        t_start = time.time()
+
+        for i in range(0, len(pages_to_run), chunk_size):
+            batch_pnos = pages_to_run[i : i + chunk_size]
+            rendered = []
+            for pno in batch_pnos:
+                page = doc[pno - 1]
+                pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+                rendered.append((pno, pix.tobytes("jpeg", jpg_quality=80)))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                futs = {ex.submit(_ocr_single, pno, b): (pno, len(b)) for pno, b in rendered}
+                for fut in concurrent.futures.as_completed(futs):
+                    pno, img_len = futs[fut]
+                    pno, txt, in_tok, out_tok, dt, rw = fut.result()
+                    results[pno] = txt
+                    done_count += 1
+                    total_in += in_tok
+                    total_out += out_tok
+                    rate_waits += rw
+                    try:
+                        from modules import quota_guard
+                        if hasattr(quota_guard, "record_usage"):
+                            quota_guard.record_usage(in_tok, out_tok, pages=1)
+                    except Exception:
+                        pass
+                    if progress_callback:
+                        cost_usd = (total_in * 0.10 + total_out * 0.40) / 1_000_000
+                        elapsed = max(0.01, time.time() - t_start)
+                        info = {
+                            "page": pno,
+                            "last_page": pno,
+                            "image_kb": round(img_len / 1024, 1),
+                            "img_kb": round(img_len / 1024, 1),
+                            "cost_usd": cost_usd,
+                            "session_cost_usd": cost_usd,
+                            "pages_per_sec": round(done_count / elapsed, 2),
+                            "avg_latency": round(dt, 2),
+                            "rate_limit_count": rate_waits,
+                        }
+                        try:
+                            progress_callback(done_count, total_target, pno, info)
+                        except TypeError:
+                            try:
+                                progress_callback(done_count, total_target, info)
+                            except Exception:
+                                pass
+
+        doc.close()
+        ordered_pages = [f"<!-- Sayfa {p} -->
+
+{results.get(p, '')}" for p in pages_to_run]
+        full_md = "
+
+---
+
+".join(ordered_pages)
+        cost_usd = (total_in * 0.10 + total_out * 0.40) / 1_000_000
+        return {
+            "markdown": full_md,
+            "text": full_md,
+            "content": full_md,
+            "pages_processed": done_count,
+            "page_count": done_count,
+            "total_pages": total_doc_pages,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cost_usd": cost_usd,
+            "engine": "cloud_turbo",
+            "model": model,
+            "success": True,
+        }
+
+
