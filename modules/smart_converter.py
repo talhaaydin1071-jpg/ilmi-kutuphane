@@ -3928,40 +3928,50 @@ class SmartConverter:
         from google import genai
         from google.genai import types
 
-        gcp_key = os.environ.get("GCP_CLOUD_API_KEY", "").strip()
-        if not gcp_key:
+        import json
+        from google.oauth2 import service_account
+
+        sa_raw = os.environ.get("GCP_SERVICE_ACCOUNT_JSON", "").strip()
+        gcp_location = os.environ.get("GCP_LOCATION", "us-central1").strip()
+        sa_dict = None
+        if not sa_raw:
             try:
                 import streamlit as st
-                if "GCP_CLOUD_API_KEY" in st.secrets:
-                    gcp_key = str(st.secrets["GCP_CLOUD_API_KEY"]).strip()
+                if "GCP_SERVICE_ACCOUNT_JSON" in st.secrets:
+                    val = st.secrets["GCP_SERVICE_ACCOUNT_JSON"]
+                    sa_dict = dict(val) if isinstance(val, Mapping) else json.loads(str(val))
+                elif "gcp_service_account" in st.secrets:
+                    sa_dict = dict(st.secrets["gcp_service_account"])
                 else:
                     for v in st.secrets.values():
-                        if isinstance(v, Mapping) and "GCP_CLOUD_API_KEY" in v:
-                            gcp_key = str(v["GCP_CLOUD_API_KEY"]).strip()
+                        if isinstance(v, Mapping) and "GCP_SERVICE_ACCOUNT_JSON" in v:
+                            sa_dict = json.loads(str(v["GCP_SERVICE_ACCOUNT_JSON"]))
                             break
-            except Exception:
-                pass
-        if not gcp_key:
-            raise RuntimeError("Streamlit Secrets icinde GCP_CLOUD_API_KEY bulunamadi!")
+            except Exception as e:
+                raise RuntimeError(f"GCP_SERVICE_ACCOUNT_JSON okunamadi: {e}")
+        else:
+            sa_dict = json.loads(sa_raw)
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        total_doc_pages = len(doc)
-        s_page = max(1, int(start_page or 1))
-        e_page = min(total_doc_pages, int(end_page or total_doc_pages))
-        pages_to_run = list(range(s_page, e_page + 1))
-        total_target = len(pages_to_run)
+        if not sa_dict:
+            raise RuntimeError("Streamlit Secrets icinde GCP_SERVICE_ACCOUNT_JSON bulunamadi! Lutfen Service Account JSON ekleyin.")
 
-        prompt_text = getattr(
-            self,
-            "OCR_PROMPT",
-            "Bu Arapca kitabin sayfasini eksiksiz ve harekelerine/dipnotlarina sadik kalarak temiz Markdown metnine cevir. Yorum ekleme, sadece sayfadaki metni ver.",
+        project_id = sa_dict.get("project_id")
+        creds = service_account.Credentials.from_service_account_info(
+            sa_dict,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
         )
 
         tls = threading.local()
         def _get_vertex_client():
             c = getattr(tls, "client", None)
             if c is None:
-                c = genai.Client(vertexai=True, api_key=gcp_key, http_options={"timeout": 45000})
+                c = genai.Client(
+                    vertexai=True,
+                    project=project_id,
+                    location=gcp_location,
+                    credentials=creds,
+                    http_options={"timeout": 45000},
+                )
                 tls.client = c
             return c
 
