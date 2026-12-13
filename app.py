@@ -1884,8 +1884,8 @@ def _render_tab_batch_convert(
                     st.dataframe(file_rows, use_container_width=True, hide_index=True)
 
     if not ordered_uploads:
-        if st.session_state.get("last_batch_summary"):
-            _render_batch_results_table(st.session_state["last_batch_summary"])
+        if summary := st.session_state.get("last_batch_summary"):
+            _render_batch_results_table(summary)
         return
 
     # ── TEK BİR PDF YÜKLENDİĞİNDE SAYFA ARALIĞI VE MOTOR SEÇENEĞİ ──
@@ -1943,7 +1943,7 @@ def _render_tab_batch_convert(
             batch_ocr_engine = st.selectbox(
                 "Taranmış PDF'ler için OCR motoru",
                 options=engine_order,
-                format_func=lambda k: engine_labels[k],
+                format_func=lambda k: engine_labels.get(k, k),
                 key="batch_ocr_engine_select",
             )
         with be_c2:
@@ -2025,7 +2025,7 @@ def _render_tab_batch_convert(
                     filename=single_u.name,
                     file_ext=s_ext,
                     source_bytes=s_bytes,
-                    sha256=s_chk["sha256"],
+                    sha256=s_chk.get("sha256", ""),
                     result=conv,
                 )
                 st.toast(
