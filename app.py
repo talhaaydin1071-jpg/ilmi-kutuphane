@@ -2544,6 +2544,14 @@ def _render_single_pdf_panel(
                             use_checkpoint=use_ckpt,
                             progress_callback=_on_ocr_page,
                         )
+                    elif engine_key == "cloud_turbo":
+                        result = converter.convert_scanned_pdf_with_cloud_turbo(
+                            pdf_bytes=file_bytes,
+                            start_page=start_page,
+                            end_page=end_page,
+                            filename=filename,
+                            progress_callback=_on_ocr_page,
+                        )
                     else:
                         result = converter.convert_scanned_pdf_with_gemini(
                             pdf_bytes=file_bytes,

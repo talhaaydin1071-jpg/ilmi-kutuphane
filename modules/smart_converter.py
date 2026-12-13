@@ -3908,34 +3908,3 @@ class SmartConverter:
                 "single_source": single_source,
             }
 
-        fresh_total = ev_track["fresh"] + gm_track["fresh"]
-        return {
-            "pages": pages,
-            "method": (
-                f"Çift Motorlu Mukabele (EVREN {model_name} {ev_workers} kanal + Gemini {gemini_model_name} "
-                f"{gm_workers} kanal, {dpi} DPI Gri-JPEG)"
-            ),
-            "is_cloud_ocr": True,
-            "total_cost_usd": 0.0,
-            "total_input_tokens": ev_track["in_tok"] + gm_track["in_tok"],
-            "total_output_tokens": ev_track["out_tok"] + gm_track["out_tok"],
-            "resumed_from_checkpoint": min(ev_track["resumed"], gm_track["resumed"]),
-            "timeout_pages_count": ev_track["timeouts"] + gm_track["timeouts"],
-            "evren_fallback_pages": ev_track["fallback_pages"],
-            "key_events": run["events"],
-            "last_error": run["stats"]["last_error"],
-            "elapsed_sec": run["elapsed_sec"],
-            "pages_per_sec": round(fresh_total / 2 / run["elapsed_sec"], 2) if fresh_total else 0.0,
-            "rate_limit_429_count": run["cooldown_count"],
-            "stopped_due_to_quota": False,
-            "dual_ocr": dual_ocr,
-            "dual_summary": {
-                "compared_pages": compared_pages,
-                "conflict_pages": conflict_pages,
-                "total_conflicts": total_conflicts,
-                "tashkeel_only_diffs": tashkeel_total,
-                "tatweel_only_diffs": tatweel_total,
-                "punctuation_only_diffs": punctuation_total,
-            },
-            "suspicious_summary": find_suspicious_items(pages),
-        }
