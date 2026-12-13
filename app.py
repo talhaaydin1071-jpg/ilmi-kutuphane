@@ -2156,9 +2156,9 @@ def _render_single_pdf_panel(
         file_bytes=file_bytes, filename=filename
     )
 
-    if dup_check["exists"] and dup_check["match"]:
-        matched_book = dup_check["match"]["book"]
-        matched_vol = dup_check["match"]["volume"]
+    if dup_check.get("exists", False) and dup_check.get("match"):
+        matched_book = dup_check.get("match", {}).get("book")
+        matched_vol = dup_check.get("match", {}).get("volume")
         with st.container(border=True):
             st.markdown(
                 f"<span class='ilmi-badge ilmi-badge-green'>✓ Kütüphanede Mevcut (0 Kota)</span> "
@@ -2174,11 +2174,11 @@ def _render_single_pdf_panel(
             )
         return
 
-    cache_key = f"pdf_analysis_{dup_check['sha256']}"
+    cache_key = f"pdf_analysis_{dup_check.get('sha256', '')}"
     if cache_key not in st.session_state:
         st.session_state[cache_key] = analyze_pdf(file_bytes)
-    analysis = st.session_state[cache_key]
-    total_pages = int(analysis["total_pages"])
+    analysis = st.session_state.get(cache_key)
+    total_pages = int(analysis.get("total_pages", 0)) if analysis else 0
     if total_pages == 0:
         st.error("PDF dosyasında okunabilir sayfa bulunamadı.")
         return
@@ -2186,7 +2186,7 @@ def _render_single_pdf_panel(
     with st.container(border=True):
         pdf_type_badge = (
             "<span class='ilmi-badge ilmi-badge-gold'>📷 Taranmış PDF (Cloud OCR Önerilir)</span>"
-            if analysis["is_scanned"]
+            if analysis.get("is_scanned", False)
             else "<span class='ilmi-badge ilmi-badge-green'>📄 Dijital Metin PDF (0 Kota Yerel)</span>"
         )
         st.markdown(
@@ -2217,7 +2217,7 @@ def _render_single_pdf_panel(
         }
         gemini_model = GEMINI_OCR_MODEL
         default_engine_idx = 0
-        if analysis["is_scanned"]:
+        if analysis.get("is_scanned", False):
             if converter.baseer_gpu_url:
                 default_engine_idx = 6
             elif converter.evren_api_keys:
@@ -2229,7 +2229,7 @@ def _render_single_pdf_panel(
                 "Dönüştürme Motoru",
                 options=mode_opts,
                 index=default_engine_idx,
-                key=f"pdf_engine_select_{dup_check['sha256'][:10]}",
+                key=f"pdf_engine_select_{dup_check.get('sha256', '')[:10]}",
             )
         # Motor seçimine göre Gemini modelini belirle
         if chosen_engine == mode_opts[0]:  # cloud_turbo (Flash-Lite)
@@ -2256,7 +2256,7 @@ def _render_single_pdf_panel(
                 )
             )
 
-        engine_key = engine_map[chosen_engine]
+        engine_key = engine_map.get(chosen_engine, "local")
         use_ocr = engine_key != "local"
         sel_pages = end_page - start_page + 1
 
@@ -2283,7 +2283,7 @@ def _render_single_pdf_panel(
                         "EVREN Paralel Kanal",
                         options=evren_worker_options,
                         value=evren_default_workers,
-                        key=f"evren_workers_{dup_check['sha256'][:10]}_{evren_key_count}",
+                        key=f"evren_workers_{dup_check.get('sha256', '')[:10]}_{evren_key_count}",
                         help="Varsayılan: EVREN anahtar sayısı × 2.",
                     )
                 )
@@ -2301,7 +2301,7 @@ def _render_single_pdf_panel(
                         "Baseer Paralel Kanal",
                         options=list(range(1, 33)),
                         value=BASEER_DEFAULT_WORKERS,
-                        key=f"baseer_workers_{dup_check['sha256'][:10]}",
+                        key=f"baseer_workers_{dup_check.get('sha256', '')[:10]}",
                         help="Colab L4/A100 için 1-32 arası kanal; varsayılan 20.",
                     )
                 )
