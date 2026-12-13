@@ -4049,14 +4049,9 @@ class SmartConverter:
                                 pass
 
         doc.close()
-        ordered_pages = [f"<!-- Sayfa {p} -->
-
-{results.get(p, '')}" for p in pages_to_run]
-        full_md = "
-
----
-
-".join(ordered_pages)
+        nl = chr(10)
+        ordered_pages = [f"<!-- Sayfa {p} -->" + nl + nl + str(results.get(p, "")) for p in pages_to_run]
+        full_md = (nl + nl + "---" + nl + nl).join(ordered_pages)
         cost_usd = (total_in * 0.10 + total_out * 0.40) / 1_000_000
         return {
             "markdown": full_md,
