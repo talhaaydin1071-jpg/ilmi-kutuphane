@@ -3932,7 +3932,7 @@ class SmartConverter:
         from google.oauth2 import service_account
 
         sa_raw = os.environ.get("GCP_SERVICE_ACCOUNT_JSON", "").strip()
-        gcp_location = os.environ.get("GCP_LOCATION", "us-central1").strip()
+        gcp_location = os.environ.get("GCP_LOCATION", "global").strip()
         sa_dict = None
         if not sa_raw:
             try:
