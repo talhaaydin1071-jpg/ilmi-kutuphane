@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 
 # Alt modüller diskte güncellendiğinde Streamlit'in sys.modules önbelleğini otomatik tazele
 _MODULE_ORDER = (
+    "modules.arabic_utils",
     "modules.gdrive_manager",
     "modules.storage_manager",
     "modules.quota_guard",
@@ -42,6 +43,7 @@ _MODULE_ORDER = (
     "modules.llm_formatter",
     "modules.mukabele_ui",
     "modules.century_archiver",
+    "modules.archive_maintenance",
 )
 _MTIME_CACHE: Dict[str, int] = getattr(sys, "_ilmi_kutuphane_mtimes", {})
 for _mod_name in _MODULE_ORDER:
@@ -61,6 +63,7 @@ from modules.century_archiver import (
     extract_metadata_from_content_regex,
     run_batch_convert_and_archive,
 )
+from modules.archive_maintenance import DriveArchiveMerger
 from modules.drive_lookup import DriveLookup
 from modules.llm_formatter import (
     build_bilingual_title_prefix,
@@ -73,6 +76,8 @@ from modules.quota_guard import DEFAULT_MONTHLY_BUDGET_USD, QuotaGuard
 from modules.smart_converter import (
     BASEER_DEFAULT_MODEL,
     BASEER_DEFAULT_WORKERS,
+    CLOUD_TURBO_OCR_MODEL,
+    CLOUD_TURBO_DESCRIPTION,
     EVREN_DEFAULT_MODEL,
     EVREN_DEFAULT_WORKERS,
     EVREN_OCR_MODELS,
@@ -513,6 +518,171 @@ def _get_last_sync_display(storage: StorageManager, index_data: Dict[str, Any]) 
     return "Henüz Yok"
 
 
+@st.dialog("🧹 Drive Arşivindeki Bölünmüş Müellif & Ciltleri Birleştir", width="large")
+def _render_drive_archive_merge_dialog(storage: StorageManager) -> None:
+    """Tespit edilen mükerrer müellif ve dağınık cilt birleştirmelerini onaylatır."""
+    st.caption(
+        "Bu araç önce yalnızca okuma yapar ve birleştirme planını listeler. "
+        "Onayladığınızda mükerrer müellif klasörleri tek klasörde, dağınık ciltler "
+        "tek kitap klasöründe `01, 02, 03...` sırasıyla birleştirilir; yalnızca "
+        "boş kalan klasörler temizlenir."
+    )
+
+    app_result = st.session_state.get("drive_merge_result")
+    if app_result:
+        applied = app_result.get("applied", {})
+        rebuild = app_result.get("rebuild", {})
+        st.success(
+            f"Birleştirme tamamlandı: {len(applied.get('merged_author_folders', []))} "
+            f"müellif klasörü, {len(applied.get('merged_book_folders', []))} kitap klasörü "
+            f"birleştirildi; {len(applied.get('renamed_files', []))} cilt dosyası "
+            f"standart adlandırıldı."
+        )
+        if rebuild:
+            st.info(
+                f"Arşiv indeksi yeniden oluşturuldu: {rebuild.get('book_count', 0)} kitap, "
+                f"{rebuild.get('volume_count', 0)} cilt."
+            )
+        if applied.get("errors"):
+            with st.expander("⚠️ Uyarılar / Tamamlanamayan İşlemler", expanded=True):
+                for err in applied["errors"][:50]:
+                    st.warning(err)
+        if applied.get("skipped"):
+            with st.expander("ℹ️ Silinmeyen Boş Olmayan Klasörler"):
+                for item in applied["skipped"][:50]:
+                    st.write(item)
+        if st.button("Kapat", type="primary", use_container_width=True):
+            st.session_state.pop("show_drive_merge_dialog", None)
+            st.session_state.pop("drive_merge_result", None)
+            st.session_state.pop("drive_merge_plan", None)
+            st.rerun()
+        return
+
+    scan_error = st.session_state.get("drive_merge_scan_error")
+    if scan_error:
+        st.error(f"Tarama hatası: {scan_error}")
+        if st.button("🔄 Yeniden Tara", use_container_width=True):
+            st.session_state.pop("drive_merge_scan_error", None)
+            st.session_state.pop("drive_merge_plan", None)
+            st.rerun()
+        return
+
+    plan = st.session_state.get("drive_merge_plan")
+    if plan is None:
+        with st.spinner("Arşiv ağacı taranıyor; mükerrer müellif ve ciltler aranıyor..."):
+            try:
+                merger = DriveArchiveMerger(storage)
+                plan = merger.scan()
+                st.session_state["drive_merge_plan"] = plan
+            except Exception as exc:
+                st.session_state["drive_merge_scan_error"] = str(exc)
+                st.rerun()
+                return
+
+    author_groups = plan.get("author_groups", [])
+    book_groups = plan.get("book_groups", [])
+    st.markdown(
+        f"**Tarama özeti:** {plan.get('total_author_folders', 0)} müellif klasörü, "
+        f"{plan.get('total_book_folders', 0)} kitap klasörü, "
+        f"{plan.get('total_files', 0)} cilt dosyası incelendi."
+    )
+
+    if not author_groups:
+        st.info(
+            "Birleştirilecek bölünmüş müellif veya dağınık cilt bulunamadı. "
+            "Arşiv klasör yapısı zaten düzenli görünüyor."
+        )
+        if st.button("Kapat", use_container_width=True):
+            st.session_state.pop("show_drive_merge_dialog", None)
+            st.session_state.pop("drive_merge_plan", None)
+            st.rerun()
+        return
+
+    st.warning(
+        f"{len(author_groups)} müellif grubunda ve {len(book_groups)} kitap grubunda "
+        "birleştirme/düzenleme öneriliyor. Uygulamadan önce listeyi inceleyin."
+    )
+
+    for index, group in enumerate(author_groups, start=1):
+        target = group.get("new_target_name") or group.get("target_name")
+        old_target = group.get("target_name")
+        with st.expander(
+            f"{index}. {group.get('century_name')} → {target}",
+            expanded=index <= 3,
+        ):
+            if old_target != target:
+                st.markdown(f"**Klasör adı standartlaştırılacak:** `{old_target}` → `{target}`")
+            duplicates = group.get("duplicates", [])
+            if duplicates:
+                st.markdown("**Birleştirilecek mükerrer müellif klasörleri:**")
+                for dup in duplicates:
+                    st.write(f"- `{dup.get('name')}`")
+            for book_group in group.get("book_groups", []):
+                st.markdown(
+                    f"**Kitap:** `{book_group.get('target_book_name')}` → "
+                    f"`{book_group.get('new_target_book_name')}`"
+                )
+                folders = book_group.get("folders", [])
+                if len(folders) > 1:
+                    st.write(
+                        "Dağınık kitap klasörleri: "
+                        + ", ".join(f"`{f.get('name')}`" for f in folders)
+                    )
+                st.write(
+                    f"Toplanacak cilt dosyası: **{book_group.get('planned_volume_count', 0)}**"
+                )
+                renumbering = book_group.get("renumbering", [])
+                if renumbering:
+                    with st.expander(
+                        f"↪️ {len(renumbering)} dosya yeniden adlandırılacak",
+                        expanded=False,
+                    ):
+                        for item in renumbering[:25]:
+                            st.write(
+                                f"- `{item.get('old_name')}` → `{item.get('new_name')}`"
+                            )
+                        if len(renumbering) > 25:
+                            st.caption(f"... ve {len(renumbering) - 25} dosya daha.")
+
+    confirmed = st.checkbox(
+        "Tespit edilen birleştirme planını onaylıyorum; boş kalan mükerrer klasörler silinsin.",
+        key="drive_merge_confirm",
+    )
+    col_apply, col_rescan, col_cancel = st.columns([2.0, 1.2, 0.9])
+    with col_apply:
+        if st.button(
+            "✅ Planı Uygula ve Arşivi Birleştir",
+            type="primary",
+            use_container_width=True,
+            disabled=not confirmed,
+        ):
+            with st.spinner("Klasörler birleştiriliyor ve arşiv indeksi yeniden oluşturuluyor..."):
+                try:
+                    merger = DriveArchiveMerger(storage)
+                    applied = merger.apply(plan)
+                    rebuild = merger.rebuild_archive_index()
+                    st.session_state["drive_merge_result"] = {
+                        "applied": applied,
+                        "rebuild": rebuild,
+                    }
+                    st.session_state.pop("drive_merge_plan", None)
+                except Exception as exc:
+                    st.error(f"Birleştirme sırasında hata oluştu: {exc}")
+                    return
+            st.rerun()
+    with col_rescan:
+        if st.button("🔄 Yeniden Tara", use_container_width=True):
+            st.session_state.pop("drive_merge_plan", None)
+            st.session_state.pop("drive_merge_scan_error", None)
+            st.rerun()
+    with col_cancel:
+        if st.button("İptal", use_container_width=True):
+            st.session_state.pop("show_drive_merge_dialog", None)
+            st.session_state.pop("drive_merge_plan", None)
+            st.rerun()
+
+
+
 def _human_century_label(century_folder: str) -> str:
     if not century_folder or century_folder == UNKNOWN_CENTURY_FOLDER:
         return "Asrı Belirsiz"
@@ -666,8 +836,16 @@ def _verify_metadata_for_pages(
     if result.get("ok"):
         if result.get("kitap_adi_ar"):
             merged["kitap_adi_arapca"] = str(result["kitap_adi_ar"]).strip()
+        if result.get("ana_kitap_adi_ar"):
+            merged["ana_kitap_adi_ar"] = str(result["ana_kitap_adi_ar"]).strip()
         if result.get("muellif_ar"):
             merged["muellif"] = str(result["muellif_ar"]).strip()
+        ai_cilt_no = int(result.get("cilt_no", 0) or 0)
+        if ai_cilt_no > 0:
+            merged["cilt_no"] = ai_cilt_no
+            merged["_cilt_no_belirsiz"] = bool(
+                base.get("_cilt_no_belirsiz") and ai_cilt_no <= 1
+            )
         if result.get("vefat_hicri") not in (None, ""):
             merged["vefat_hicri"] = result["vefat_hicri"]
         if result.get("vefat_miladi") not in (None, ""):
@@ -691,6 +869,8 @@ def _merge_ai_into_edited_metadata(
         return merged
     keys = (
         "kitap_adi_arapca",
+        "ana_kitap_adi_ar",
+        "cilt_no",
         "muellif",
         "vefat_hicri",
         "vefat_miladi",
@@ -709,6 +889,8 @@ def _merge_ai_into_edited_metadata(
     merged["kitap_adi"] = build_bilingual_title_prefix(merged)
     merged["_ai_verified"] = True
     merged["_ai_source"] = ai_meta.get("_ai_source", "")
+    if "_cilt_no_belirsiz" in ai_meta:
+        merged["_cilt_no_belirsiz"] = bool(ai_meta["_cilt_no_belirsiz"])
     return merged
 
 
@@ -809,8 +991,10 @@ def _render_direct_archive_preview(
                     )
                 )
 
+        base_cilt_no = max(1, int(meta.get("cilt_no", 1) or 1))
         edited_meta = {
             "kitap_adi_arapca": kitap_ar.strip(),
+            "ana_kitap_adi_ar": kitap_ar.strip(),
             "kitap_adi_turkce": kitap_tr.strip() or "İsimsiz Eser",
             "muellif": muellif.strip() or "Müellifi Belirsiz",
             "vefat_hicri": vefat_hicri.strip() or "Belirsiz",
@@ -820,6 +1004,8 @@ def _render_direct_archive_preview(
             "cilt_no": cilt_no,
             "cilt_adi_arapca": default_arabic_volume_name(cilt_no),
             "cok_ciltli": cilt_no > 1,
+            "_cilt_no_belirsiz": bool(meta.get("_cilt_no_belirsiz"))
+            and cilt_no == base_cilt_no,
         }
         edited_meta["kitap_adi"] = build_bilingual_title_prefix(edited_meta)
 
@@ -1067,6 +1253,8 @@ def _render_sidebar() -> Dict[str, Any]:
             "letter-spacing:0.01em;margin-bottom:0.55rem;'>🏛️ Arşiv Yönetim Paneli</div>",
             unsafe_allow_html=True,
         )
+
+        quota_guard.render_sidebar_usage_bar()
 
         summary = storage.get_storage_summary()
         unsynced = (
@@ -1516,6 +1704,22 @@ def _render_sidebar() -> Dict[str, Any]:
         ):
             save_persistent_settings(persisted, settings_path=DEFAULT_SETTINGS_FILE)
 
+        # ── BÖLÜNMÜŞ MÜELLİF & CİLT BİRLEŞTİRME ──
+        if st.button(
+            "🧹 Drive Arşivindeki Bölünmüş Müellif & Ciltleri Birleştir",
+            use_container_width=True,
+            key="drive_merge_open_btn",
+            help=(
+                "Aynı müellifin farklı yazımlarla açılmış klasörlerini ve aynı kitabın "
+                "dağınık ciltlerini tespit eder; onayınızdan sonra tek klasörde birleştirir."
+            ),
+        ):
+            st.session_state["show_drive_merge_dialog"] = True
+            st.session_state.pop("drive_merge_plan", None)
+            st.session_state.pop("drive_merge_result", None)
+            st.session_state.pop("drive_merge_scan_error", None)
+            st.rerun()
+
         # ── AYLIK HARCAMA SAYACINI SIFIRLA BUTONU ──
         if st.button(
             "🔄 Aylık Harcama Sayacını Sıfırla",
@@ -1722,17 +1926,18 @@ def _render_tab_batch_convert(
     batch_baseer_workers = BASEER_DEFAULT_WORKERS
     if any(Path(u.name).suffix.lower() == ".pdf" for u in ordered_uploads):
         engine_labels = {
+            "cloud_turbo": CLOUD_TURBO_DESCRIPTION,
             "baseer": "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
             "evren": "🚀 EVREN Hızlı Paralel OCR (Kartsız)",
             "dual": "⚖️ Çift Motorlu Mukabele (EVREN + Ücretsiz Gemini)",
             "gemini": "☁️ Gemini 2.5 Flash / Flash-Lite Tier-1",
         }
         if converter.baseer_gpu_url:
-            engine_order = ["baseer", "evren", "dual", "gemini"]
+            engine_order = ["cloud_turbo", "baseer", "evren", "dual", "gemini"]
         elif converter.evren_api_keys:
-            engine_order = ["evren", "dual", "baseer", "gemini"]
+            engine_order = ["cloud_turbo", "evren", "dual", "baseer", "gemini"]
         else:
-            engine_order = ["gemini", "evren", "dual", "baseer"]
+            engine_order = ["cloud_turbo", "gemini", "evren", "dual", "baseer"]
         be_c1, be_c2, be_c3 = st.columns([2.4, 1.2, 1.2])
         with be_c1:
             batch_ocr_engine = st.selectbox(
@@ -1993,6 +2198,7 @@ def _render_single_pdf_panel(
 
         pc1, pc2, pc3 = st.columns([2.7, 1.0, 1.0])
         mode_opts = [
+            CLOUD_TURBO_DESCRIPTION,
             "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
             "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (Ücretli · 20 Kanal)",
             "⚡ Gemini 2.5 Flash-Lite (7/24 Hızlı · 20 Kanal)",
@@ -2001,20 +2207,21 @@ def _render_single_pdf_panel(
             "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
         ]
         engine_map = {
-            mode_opts[0]: "local",
-            mode_opts[1]: "gemini",
+            mode_opts[0]: "cloud_turbo",
+            mode_opts[1]: "local",
             mode_opts[2]: "gemini",
-            mode_opts[3]: "evren",
-            mode_opts[4]: "dual",
-            mode_opts[5]: "baseer",
+            mode_opts[3]: "gemini",
+            mode_opts[4]: "evren",
+            mode_opts[5]: "dual",
+            mode_opts[6]: "baseer",
         }
         gemini_model = GEMINI_OCR_MODEL
         default_engine_idx = 0
         if analysis["is_scanned"]:
             if converter.baseer_gpu_url:
-                default_engine_idx = 5
+                default_engine_idx = 6
             elif converter.evren_api_keys:
-                default_engine_idx = 3
+                default_engine_idx = 4
             else:
                 default_engine_idx = 1
         with pc1:
@@ -2024,11 +2231,15 @@ def _render_single_pdf_panel(
                 index=default_engine_idx,
                 key=f"pdf_engine_select_{dup_check['sha256'][:10]}",
             )
-        gemini_model = (
-            GEMINI_FAST_OCR_MODEL
-            if chosen_engine == mode_opts[2]
-            else GEMINI_OCR_MODEL
-        )
+        # Motor seçimine göre Gemini modelini belirle
+        if chosen_engine == mode_opts[0]:  # cloud_turbo (Flash-Lite)
+            gemini_model = GEMINI_FAST_OCR_MODEL
+        elif chosen_engine == mode_opts[2]:  # Gemini Tier-1 (Flash)
+            gemini_model = GEMINI_OCR_MODEL
+        elif chosen_engine == mode_opts[3]:  # Gemini Flash-Lite
+            gemini_model = GEMINI_FAST_OCR_MODEL
+        else:
+            gemini_model = GEMINI_OCR_MODEL
         with pc2:
             start_page = int(
                 st.number_input(
@@ -2953,6 +3164,7 @@ def _render_tab_mukabele(
         )
         edited_meta = {
             "kitap_adi_arapca": kitap_adi_arapca.strip(),
+            "ana_kitap_adi_ar": kitap_adi_arapca.strip(),
             "kitap_adi_turkce": kitap_adi_turkce.strip() or "İsimsiz Eser",
             "muellif": muellif.strip() or "Müellifi Belirsiz",
             "vefat_hicri": vefat_hicri.strip() or "Belirsiz",
@@ -2962,6 +3174,8 @@ def _render_tab_mukabele(
             "cilt_no": cilt_no,
             "cilt_adi_arapca": cilt_ar,
             "cok_ciltli": cilt_no > 1 or bool(meta.get("cok_ciltli")),
+            "_cilt_no_belirsiz": bool(meta.get("_cilt_no_belirsiz"))
+            and cilt_no == int(meta.get("cilt_no", 1) or 1),
         }
         edited_meta["kitap_adi"] = build_bilingual_title_prefix(edited_meta)
 
@@ -3134,6 +3348,9 @@ def main() -> None:
     total_books: int = cfg["total_books"]
     gemini_api_key: str = cfg["gemini_api_key"]
     evren_api_keys: str = cfg.get("evren_api_keys", "")
+
+    if st.session_state.get("show_drive_merge_dialog"):
+        _render_drive_archive_merge_dialog(storage)
 
     converter = SmartConverter(
         quota_guard=quota_guard,

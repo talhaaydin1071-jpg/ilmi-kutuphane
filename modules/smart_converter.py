@@ -68,6 +68,10 @@ MUKABELE_SYSTEM_PROMPT = (
 GEMINI_OCR_MODEL = "gemini-2.5-flash"
 GEMINI_FAST_OCR_MODEL = "gemini-2.5-flash-lite"
 GEMINI_OCR_MODELS = (GEMINI_OCR_MODEL, GEMINI_FAST_OCR_MODEL)
+
+# Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)
+CLOUD_TURBO_OCR_MODEL = "gemini-2.5-flash-lite"
+CLOUD_TURBO_DESCRIPTION = "⚡ Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)"
 OCR_RENDER_DPI = 150
 OCR_JPEG_QUALITY = 80
 DEFAULT_OCR_MAX_WORKERS = 20
