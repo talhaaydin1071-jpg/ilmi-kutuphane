@@ -2440,7 +2440,8 @@ def _render_single_pdf_panel(
                     "evren": f"🚀 EVREN {evren_model} ({evren_workers} Kanal)",
                     "dual": f"⚖️ Çift Motor (EVREN {evren_model} + Gemini ücretsiz)",
                     "baseer": f"🚀 Baseer Ultra GPU OCR ({baseer_workers} Kanal)",
-                }[engine_key]
+                    "cloud_turbo": "⚡ Google Cloud Kredili Turbo OCR (20 Kanal)",
+                }.get(engine_key, engine_key)
                 ocr_prog = st.progress(
                     0.0,
                     text=f"{engine_title} · 150 DPI Gri-JPEG q=80: 0 / {sel_pages} sayfa...",
