@@ -16,6 +16,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from modules.arabic_utils import clean_book_title, extract_volume_number
+
 EVREN_API_BASE_URL = os.getenv("EVREN_API_BASE_URL", "https://evren-llmapi.ssyz.org.tr/v1")
 EVREN_VERIFY_MODEL = "deepseek-v4.1-flash"
 GEMINI_VERIFY_MODEL = "gemini-2.5-flash"
@@ -35,14 +37,28 @@ METADATA_VERIFICATION_SYSTEM_PROMPT = (
     "KESİN KURALLAR:\n"
     "1) Kitap adından ve varsa ilk 2 sayfa metninden eserin tam Arapça adını, asıl "
     "müellifini ve KESİN Hicrî vefat yılını JSON olarak döndür: "
-    '{"kitap_adi_ar": "...", "muellif_ar": "...", "vefat_hicri": 758, '
-    '"vefat_miladi": 1357, "asir": "08"}\n'
-    "2) Eser bir şerh, haşiye veya ihtisar ise (örn. Gâyetü'l-Beyân, Reddü'l-Muhtâr, "
+    '{"kitap_adi_ar": "...", "ana_kitap_adi_ar": "...", "muellif_ar": "...", '
+    '"vefat_hicri": 758, "vefat_miladi": 1357, "asir": "08", "cilt_no": 1}\n'
+    "2) `ana_kitap_adi_ar` alanına cilt/cüz bilgisinden TAMAMEN arındırılmış SAF "
+    "kitap adını yaz. `ج 1`, `الجزء الثاني`, `المجلد 3`, `القسم الأول`, `Cilt 4`, "
+    "`_05` gibi ekleri ve cilt numaralarını bu alandan kesinlikle çıkar. Örnek: "
+    "`الذخيرة البرهانية`.\n"
+    "3) `kitap_adi_ar` da aynı saf adı taşısın; cilt bilgisi yalnızca `cilt_no` "
+    "alanında yer alsın. `cilt_no` bir tam sayıdır: dosya adından, kapaktan veya "
+    "metinden `1, 2, 3`, `ج1`, `المجلد الثاني`, `cilt 4`, `_05` gibi bir cilt "
+    "numarası tespit ediliyorsa o sayıyı yaz; eser tek ciltse `1` yaz. Çok ciltli "
+    "olduğu açık olduğu halde numara tespit edilemiyorsa `0` yaz.\n"
+    "4) `muellif_ar` alanına uzun nesep zincirini değil, klasik tabakattaki en kısa "
+    "MEŞHUR adı ve vefatı standart formatta yaz: "
+    "`<Meşhur Kısa İsim> (ت <HicriYıl> هـ)`. Örnek: "
+    "`برهان الدين ابن مازه البخاري (ت 616 هـ)`. `بن ... بن ...` şeklindeki uzun "
+    "nesep zincirlerini kısalt; yalnızca ayırt edici meşhur adı ve nisbeyi koru.\n"
+    "5) Eser bir şerh, haşiye veya ihtisar ise (örn. Gâyetü'l-Beyân, Reddü'l-Muhtâr, "
     "Fethu'l-Kadîr), metin sahibinin değil ŞÂRİHİN / HAŞİYE MÜELLİFİNİN vefat yılını yaz.\n"
-    "3) Baskı yılını (örn. 1422, 2005), tahkik tarihini veya muhakkikin ölüm tarihini "
+    "6) Baskı yılını (örn. 1422, 2005), tahkik tarihini veya muhakkikin ölüm tarihini "
     "ASLA müellif vefat tarihi olarak yazma!\n"
-    '4) Müellif hayattaysa "vefat_hicri": "معاصر" döndür.\n'
-    "5) Hicrî vefat yılına göre asır klasörünü mevcut Google Drive arşiv klasör "
+    '7) Müellif hayattaysa "vefat_hicri": "معاصر" döndür.\n'
+    "8) Hicrî vefat yılına göre asır klasörünü mevcut Google Drive arşiv klasör "
     "yapımızla birebir uyumlu hesapla (örn. H. 758 -> 8. Asır; `asir` alanı iki "
     'haneli "08" biçiminde olsun).\n\n'
     "Emin olmadığın bilgiyi uydurma; en yakın kesin künyeyi ver. Yalnızca JSON döndür."
@@ -101,10 +117,32 @@ def _has_core_metadata(parsed: Optional[Dict[str, Any]]) -> bool:
     """JSON içinde en az bir temel künye alanı (ad, müellif veya vefat yılı) var mı?"""
     if not isinstance(parsed, dict):
         return False
-    for key in ("kitap_adi_ar", "kitap_adi", "muellif_ar", "muellif", "vefat_hicri"):
+    for key in (
+        "kitap_adi_ar",
+        "ana_kitap_adi_ar",
+        "kitap_adi",
+        "muellif_ar",
+        "muellif",
+        "vefat_hicri",
+    ):
         if str(parsed.get(key) or "").strip():
             return True
     return False
+
+
+def _normalize_volume_no(value: Any) -> int:
+    """AI'nin döndürdüğü cilt numarasını güvenli bir tam sayıya çevirir."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if 1 <= number <= 500 else 0
+    text = _translate_arabic_digits(value).strip()
+    match = re.search(r"\d{1,3}", text)
+    if match:
+        number = int(match.group(0))
+        return number if 1 <= number <= 500 else 0
+    return 0
 
 
 def _translate_arabic_digits(value: Any) -> str:
@@ -376,7 +414,9 @@ def verify_book_metadata_with_ai(
         )
         return {
             "ok": False,
-            "kitap_adi_ar": (book_title or "").strip(),
+            "kitap_adi_ar": "",
+            "ana_kitap_adi_ar": "",
+            "cilt_no": 0,
             "muellif_ar": "",
             "vefat_hicri": "",
             "vefat_miladi": "",
@@ -390,10 +430,14 @@ def verify_book_metadata_with_ai(
             "error": errors or "AI künye yanıtı ayrıştırılamadı",
         }
 
-    kitap_ar = str(parsed.get("kitap_adi_ar") or parsed.get("kitap_adi") or "").strip()
+    raw_title = str(parsed.get("ana_kitap_adi_ar") or parsed.get("kitap_adi_ar") or parsed.get("kitap_adi") or "").strip()
+    kitap_ar = clean_book_title(raw_title) or clean_book_title(book_title)
     muellif_ar = str(parsed.get("muellif_ar") or parsed.get("muellif") or "").strip()
     vefat_hicri = _normalize_year(parsed.get("vefat_hicri"))
     vefat_miladi = _normalize_year(parsed.get("vefat_miladi"))
+    cilt_no = _normalize_volume_no(parsed.get("cilt_no"))
+    if cilt_no <= 0:
+        cilt_no = extract_volume_number(raw_title) or extract_volume_number(book_title) or 1
 
     century = _compute_century_fields(vefat_hicri)
     if not isinstance(vefat_miladi, int) and century.get("miladi_yil"):
@@ -402,6 +446,8 @@ def verify_book_metadata_with_ai(
     return {
         "ok": True,
         "kitap_adi_ar": kitap_ar or (book_title or "").strip(),
+        "ana_kitap_adi_ar": kitap_ar or (book_title or "").strip(),
+        "cilt_no": int(cilt_no),
         "muellif_ar": muellif_ar,
         "vefat_hicri": vefat_hicri,
         "vefat_miladi": vefat_miladi,

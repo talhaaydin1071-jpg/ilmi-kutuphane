@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -1568,6 +1569,126 @@ class StorageManager:
                 }
             )
         return results
+
+    def clear_folder_cache(self) -> None:
+        """Klasör/ID önbelleğini temizler (taşıma/silme sonrası taze sorgu için)."""
+        with self._cache_lock:
+            self._folder_cache.clear()
+
+    def move_item(self, item_id: str, new_parent_id: str) -> Dict[str, Any]:
+        """Dosya veya klasörü yeni bir üst klasöre taşır."""
+        if self.is_drive_connected:
+            self._ensure_fresh_credentials()
+            svc = self._get_thread_service()
+            old_parents = self._execute_with_retry(
+                lambda: svc.files()
+                .get(
+                    fileId=item_id,
+                    fields="id, name, parents",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            ).get("parents") or []
+            moved = self._execute_with_retry(
+                lambda: svc.files()
+                .update(
+                    fileId=item_id,
+                    addParents=new_parent_id,
+                    removeParents=",".join(str(p) for p in old_parents),
+                    fields="id, name, parents",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            return {"id": moved.get("id", item_id), "name": moved.get("name", "")}
+
+        source = Path(item_id)
+        target_dir = Path(new_parent_id)
+        if not source.exists():
+            raise FileNotFoundError(f"Taşınacak öğe bulunamadı: {source}")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        destination = target_dir / source.name
+        if destination.exists():
+            if source.is_dir() and destination.is_dir():
+                # Hedef klasör varsa içeriğini birleştir, kaynağı sonra sil.
+                for child in list(source.iterdir()):
+                    child_target = destination / child.name
+                    if child_target.exists():
+                        if child.is_dir() and child_target.is_dir():
+                            for sub in list(child.iterdir()):
+                                shutil.move(str(sub), str(child_target / sub.name))
+                            child.rmdir()
+                        else:
+                            continue
+                    else:
+                        shutil.move(str(child), str(child_target))
+                source.rmdir()
+            else:
+                raise FileExistsError(f"Hedefte aynı adlı öğe var: {destination}")
+        else:
+            shutil.move(str(source), str(destination))
+        return {"id": str(destination), "name": destination.name}
+
+    def rename_item(self, item_id: str, new_name: str) -> Dict[str, Any]:
+        """Dosya/klasörü yeniden adlandırır (yerel modda yol da taşınır)."""
+        safe_name = sanitize_filename(new_name)
+        if self.is_drive_connected:
+            self._ensure_fresh_credentials()
+            svc = self._get_thread_service()
+            updated = self._execute_with_retry(
+                lambda: svc.files()
+                .update(
+                    fileId=item_id,
+                    body={"name": safe_name},
+                    fields="id, name",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            return {"id": updated.get("id", item_id), "name": updated.get("name", safe_name)}
+
+        source = Path(item_id)
+        if not source.exists():
+            raise FileNotFoundError(f"Yeniden adlandırılacak öğe bulunamadı: {source}")
+        destination = source.with_name(safe_name)
+        source.rename(destination)
+        return {"id": str(destination), "name": destination.name}
+
+    def delete_item(self, item_id: str) -> bool:
+        """Dosya/klasörü siler. Drive modunda `trashed=True` ile geri dönüşüme taşır."""
+        if self.is_drive_connected:
+            self._ensure_fresh_credentials()
+            svc = self._get_thread_service()
+            self._execute_with_retry(
+                lambda: svc.files()
+                .update(
+                    fileId=item_id,
+                    body={"trashed": True},
+                    fields="id, trashed",
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            return True
+
+        target = Path(item_id)
+        if not target.exists():
+            return False
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+        return True
+
+    def delete_folder_if_empty(self, folder_id: str) -> bool:
+        """Klasör tamamen boşsa siler; içinde öğe varsa dokunmaz."""
+        try:
+            children = self.list_files(folder_id)
+        except Exception:
+            return False
+        if children:
+            return False
+        return self.delete_item(folder_id)
 
     def _get_sync_ledger_path(self) -> Path:
         sys_dir = self.local_root / SYSTEM_FOLDER_NAME

@@ -14,6 +14,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
+from modules.arabic_utils import clean_book_title, standard_volume_filename
+
 from modules.gdrive_manager import sanitize_filename
 
 _ARABIC_ORDINAL_VOLUMES: Dict[int, str] = {
@@ -77,22 +79,35 @@ def build_bilingual_title_prefix(metadata: Dict[str, Any]) -> str:
     return "İsimsiz Eser"
 
 
-def build_volume_markdown_filename(cilt_no: int = 1) -> str:
-    """4. Katman standart cilt dosya adını üretir: `المجلد 01.md`, `المجلد 02.md`..."""
+def build_volume_markdown_filename(cilt_no: int = 1, book_title_ar: str = "") -> str:
+    """4. Katman standart cilt dosya adını üretir.
+
+    Kitap adı verildiğinde `01_<KitapAdi>_Cilt_01.md`; verilmediğinde eski
+    uyumluluk için `المجلد 01.md` biçimini döndürür.
+    """
     n = max(1, int(cilt_no or 1))
+    title = clean_book_title(book_title_ar)
+    if title:
+        return sanitize_filename(standard_volume_filename(n, title), max_length=220)
     return f"المجلد {n:02d}.md"
 
 
 def build_output_names(metadata: Dict[str, Any]) -> Dict[str, str]:
-    """4 katmanlı arşiv yapısının (`Asır -> Müellif -> Kitap -> المجلد 01.md`) en alt
-    katmanı olan standart `المجلد 01.md` dosya adını üretir.
+    """4 katmanlı arşiv yapısının en alt katmanı olan standart cilt dosya adını üretir.
+
+    Yeni adlandırma: `01_<Saf Kitap Adı>_Cilt_01.md`, `02_<...>_Cilt_02.md`.
     """
     cilt_no = max(1, int(metadata.get("cilt_no", 1) or 1))
     cilt_ar = (
         metadata.get("cilt_adi_arapca") or ""
     ).strip() or default_arabic_volume_name(cilt_no)
     title_prefix = build_bilingual_title_prefix(metadata)
-    md_filename = build_volume_markdown_filename(cilt_no)
+    book_title_ar = (
+        metadata.get("ana_kitap_adi_ar")
+        or metadata.get("kitap_adi_arapca")
+        or ""
+    ).strip()
+    md_filename = build_volume_markdown_filename(cilt_no, book_title_ar)
 
     return {
         "cilt_no_str": str(cilt_no),
@@ -148,6 +163,7 @@ def build_metadata_header(
     lines = [
         "---",
         f'kitap_adi_arapca: "{safe_ar}"',
+        f'ana_kitap_adi_ar: "{safe_ar}"',
         f'kitap_adi_turkce: "{safe_tr}"',
         f'muellif: "{safe_muellif}"',
         f'vefat_hicri: "{vefat_h}"',

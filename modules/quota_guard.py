@@ -3,9 +3,12 @@
 Özellikler:
 - Yalnızca Gemini API / Cloud OCR çağrılarında harcanan giriş-çıkış token maliyetini gerçek zamanlı
   toplayarak yerel `kullanim_kotasi.json` dosyasına kalıcı olarak kaydeder.
-- Aylık bütçe değerini (`$40.00` varsayılan) `ayarlar.json` ile senkronize tutar.
+- Aylık bütçe değerini (`$35.00` = `1.750 TL` varsayılan tavan) `ayarlar.json` ile senkronize tutar.
 - Sağ üst köşede 4 metrikli (`Aylık Bütçe`, `Harcanan`, `Kalan Kredi`, `Tahmini Kalan OCR`) ve
   ince `st.progress` çubuklu "💳 Aylık Cloud Kredisi & OCR Maliyet Takibi" kartını çizer.
+- Kenar çubuğunda "Aylık Kredi Kullanımı: X TL / 1.750 TL" ilerleme çubuğunu çizer.
+- Aylık tavan (`1.750 TL`) dolduğunda `ensure_quota_available()` üzerinden TÜM API çağrılarını
+  anında durdurur (`QuotaExceededError`).
 - Yerel dönüşümlerin (Word / HTML / Dijital PDF) `$0.00` olduğunu ve kotadan düşmediğini açıkça gösterir.
 """
 
@@ -28,17 +31,59 @@ from modules.gdrive_manager import (
     save_persistent_settings,
 )
 
-# Gemini 2.5 Flash token birim fiyatları (USD / 1.000.000 token)
+# Token birim fiyatları (USD / 1.000.000 token)
 GEMINI_25_FLASH_INPUT_USD_PER_1M = 0.30
 GEMINI_25_FLASH_OUTPUT_USD_PER_1M = 2.50
 
-# 1 taranmış PDF sayfası (200 DPI görsel + standart metin çıktısı) ortalama birim maliyeti (~$0.0003 -> $40 ile ~133.333 sayfa)
+GEMINI_25_FLASH_LITE_INPUT_USD_PER_1M = 0.10
+GEMINI_25_FLASH_LITE_OUTPUT_USD_PER_1M = 0.40
+
+# Model adı -> (giriş USD/1M, çıkış USD/1M). Bilinmeyen modeller Flash-Lite sayılır.
+MODEL_COSTS_USD_PER_1M = {
+    "gemini-2.5-flash-lite": (
+        GEMINI_25_FLASH_LITE_INPUT_USD_PER_1M,
+        GEMINI_25_FLASH_LITE_OUTPUT_USD_PER_1M,
+    ),
+    "gemini-2.5-flash": (
+        GEMINI_25_FLASH_INPUT_USD_PER_1M,
+        GEMINI_25_FLASH_OUTPUT_USD_PER_1M,
+    ),
+    "gemini-flash-latest": (
+        GEMINI_25_FLASH_INPUT_USD_PER_1M,
+        GEMINI_25_FLASH_OUTPUT_USD_PER_1M,
+    ),
+    "gemini-2.5-pro": (1.25, 10.00),
+}
+DEFAULT_MODEL_COST_USD_PER_1M = MODEL_COSTS_USD_PER_1M["gemini-2.5-flash-lite"]
+
+# 1 taranmış PDF sayfası (200 DPI görsel + standart metin çıktısı) ortalama birim maliyeti (~$0.0003 -> $35 ile ~116.000 sayfa)
 DEFAULT_ESTIMATED_COST_PER_PAGE_USD = 0.0003
 
+# API USD ile faturalandırır, bütçe TL ile gösterilir (35 USD * 50 TL = 1.750 TL)
+USD_TO_TRY_RATE = 50.00
+
+# KESİN AYLIK TAVAN: bu tutara ulaşılınca TÜM API çağrıları durdurulur.
+DEFAULT_MONTHLY_BUDGET_USD = 35.00
+MONTHLY_CEILING_USD = 35.00
+MONTHLY_CEILING_TRY = MONTHLY_CEILING_USD * USD_TO_TRY_RATE  # 1.750 TL
+
 LOCK_THRESHOLD_USD = 0.50
-DEFAULT_MONTHLY_BUDGET_USD = 40.00
 
 _QUOTA_FILE_LOCK = threading.Lock()
+
+
+class QuotaExceededError(RuntimeError):
+    """Aylık kredi tavanı (1.750 TL / 35 USD) dolduğunda tüm API çağrılarını kesen hata."""
+
+    def __init__(self, status: Dict[str, Any]):
+        self.status = status
+        super().__init__(
+            "KOTA SINIRINA ULAŞILDI! Aylık kredi kullanımı "
+            f"{status.get('harcanan_try', 0.0):,.0f} TL / "
+            f"{_format_tr_thousands(int(status.get('butce_try', MONTHLY_CEILING_TRY)))} TL "
+            "tavanına ulaştı. Tüm API çağrıları güvenlik için durduruldu. Bir sonraki ayı "
+            "bekleyin veya ⚙️ Ayarlar menüsünden limiti yükseltin."
+        )
 
 
 def _format_tr_thousands(value: int) -> str:
@@ -63,14 +108,39 @@ def _extract_token_counts(usage_metadata: Any) -> tuple[int, int, int]:
     return prompt_tokens, candidates_tokens, thoughts_tokens
 
 
+def get_model_costs(model_name: Optional[str] = None) -> tuple:
+    """Model adına göre (giriş USD/1M, çıkış USD/1M) birim fiyatlarını döndürür."""
+    if not model_name:
+        return DEFAULT_MODEL_COST_USD_PER_1M
+    key = str(model_name).strip().lower()
+    if key in MODEL_COSTS_USD_PER_1M:
+        return MODEL_COSTS_USD_PER_1M[key]
+    for name, costs in MODEL_COSTS_USD_PER_1M.items():
+        if name in key:
+            return costs
+    return DEFAULT_MODEL_COST_USD_PER_1M
+
+
 def calculate_gemini_cost_usd(
-    prompt_tokens: int, candidates_tokens: int, thoughts_tokens: int = 0
+    prompt_tokens: int,
+    candidates_tokens: int,
+    thoughts_tokens: int = 0,
+    model_name: Optional[str] = None,
 ) -> float:
-    """Gemini 2.5 Flash giriş + çıkış token kullanımından gerçek USD maliyetini hesaplar."""
-    input_cost = (prompt_tokens / 1_000_000.0) * GEMINI_25_FLASH_INPUT_USD_PER_1M
+    """Giriş + çıkış (ve düşünce) token kullanımından gerçek USD maliyetini hesaplar."""
+    input_rate, output_rate = get_model_costs(model_name)
+    input_cost = (prompt_tokens / 1_000_000.0) * input_rate
     output_total = candidates_tokens + thoughts_tokens
-    output_cost = (output_total / 1_000_000.0) * GEMINI_25_FLASH_OUTPUT_USD_PER_1M
+    output_cost = (output_total / 1_000_000.0) * output_rate
     return round(input_cost + output_cost, 6)
+
+
+def usd_to_try(amount_usd: float) -> float:
+    """USD tutarını sabit kur üzerinden TL karşılığına çevirir."""
+    try:
+        return round(float(amount_usd) * USD_TO_TRY_RATE, 4)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class QuotaGuard:
@@ -232,6 +302,13 @@ class QuotaGuard:
             "aylik_butce_usd": budget,
             "harcanan_usd": spent,
             "kalan_usd": remaining,
+            # TL cinsinden gösterim (35 USD * 50 TL = 1.750 TL aylık tavan)
+            "butce_try": round(budget * USD_TO_TRY_RATE, 2),
+            "harcanan_try": round(spent * USD_TO_TRY_RATE, 2),
+            "kalan_try": round(remaining * USD_TO_TRY_RATE, 2),
+            "tavan_usd": MONTHLY_CEILING_USD,
+            "tavan_try": MONTHLY_CEILING_TRY,
+            "kur": USD_TO_TRY_RATE,
             "kalan_yuzde": min(100.0, max(0.0, remaining_pct)),
             "harcanan_yuzde": min(100.0, max(0.0, spent_pct)),
             "kalan_tahmini_sayfa": estimated_pages,
@@ -239,6 +316,7 @@ class QuotaGuard:
             "toplam_input_token": int(data.get("toplam_input_token", 0) or 0),
             "toplam_output_token": int(data.get("toplam_output_token", 0) or 0),
             "toplam_ocr_sayfa": ocr_pages,
+            "model_kullanimi": dict(data.get("model_kullanimi", {}) or {}),
             "kilitli": is_locked,
             "kilit_esigi_usd": LOCK_THRESHOLD_USD,
             "son_guncelleme": data.get("son_guncelleme", ""),
@@ -247,6 +325,16 @@ class QuotaGuard:
     def is_quota_available(self) -> bool:
         """Kalan kredi $0.50 veya üzerindeyse True, altındaysa False döndürür."""
         return not self.get_status()["kilitli"]
+
+    def ensure_quota_available(self) -> Dict[str, Any]:
+        """KOTA KESİCİ: Aylık tavan (1.750 TL / 35 USD) dolduğunda `QuotaExceededError` fırlatır.
+
+        Tüm API çağrı noktalarından çağrılır; kota müsaitse güncel durumu döndürür.
+        """
+        status = self.get_status()
+        if status.get("kilitli"):
+            raise QuotaExceededError(status)
+        return status
 
     def estimate_pages_cost(self, page_count: int) -> float:
         """Verilen sayfa sayısı için tahmini USD maliyetini hesaplar."""
@@ -285,13 +373,14 @@ class QuotaGuard:
         pages_processed: int = 1,
         operation: str = "cloud_ocr",
         note: str = "",
+        model_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Gemini API yanıtındaki giriş-çıkış token maliyetini hesaplayıp `kullanim_kotasi.json` içine yazar."""
         prompt_tokens, candidates_tokens, thoughts_tokens = _extract_token_counts(
             usage_metadata
         )
         cost_usd = calculate_gemini_cost_usd(
-            prompt_tokens, candidates_tokens, thoughts_tokens
+            prompt_tokens, candidates_tokens, thoughts_tokens, model_name
         )
 
         data = self._load_and_rollover_month()
@@ -312,16 +401,33 @@ class QuotaGuard:
             )
         data["son_guncelleme"] = datetime.now(timezone.utc).isoformat()
 
+        # Model bazlı kullanım kuyruğu (Gemini 2.5 Flash-Lite / Flash / Pro vb.)
+        resolved_model = (model_name or GEMINI_OCR_MODEL).strip().lower()
+        model_usage = dict(data.get("model_kullanimi", {}) or {})
+        entry = dict(model_usage.get(resolved_model, {}) or {})
+        entry["harcanan_usd"] = round(float(entry.get("harcanan_usd", 0.0) or 0.0) + cost_usd, 6)
+        entry["input_token"] = int(entry.get("input_token", 0) or 0) + prompt_tokens
+        entry["output_token"] = (
+            int(entry.get("output_token", 0) or 0) + candidates_tokens + thoughts_tokens
+        )
+        entry["islem"] = int(entry.get("islem", 0) or 0) + 1
+        if operation == "cloud_ocr":
+            entry["sayfa"] = int(entry.get("sayfa", 0) or 0) + max(0, int(pages_processed))
+        model_usage[resolved_model] = entry
+        data["model_kullanimi"] = model_usage
+
         history = data.get("islem_gecmisi", [])
         history.append(
             {
                 "zaman": data["son_guncelleme"],
                 "islem": operation,
+                "model": resolved_model,
                 "sayfa": int(pages_processed),
                 "prompt_tokens": prompt_tokens,
                 "candidates_tokens": candidates_tokens,
                 "thoughts_tokens": thoughts_tokens,
                 "maliyet_usd": cost_usd,
+                "maliyet_try": usd_to_try(cost_usd),
                 "not": note,
             }
         )
@@ -333,6 +439,8 @@ class QuotaGuard:
             "candidates_tokens": candidates_tokens,
             "thoughts_tokens": thoughts_tokens,
             "cost_usd": cost_usd,
+            "cost_try": usd_to_try(cost_usd),
+            "model": resolved_model,
             "status": self.get_status(),
         }
 
@@ -389,4 +497,46 @@ class QuotaGuard:
                 unsafe_allow_html=True,
             )
 
+        return status
+
+    def render_sidebar_usage_bar(self, container: Optional[Any] = None) -> Dict[str, Any]:
+        """Kenar çubuğunda `Aylık Kredi Kullanımı: X TL / 1.750 TL` ilerleme çubuğunu çizer.
+
+        Aylık tavan (`1.750 TL` = `35.00 USD`) dolduğunda çubuk %100 olur ve
+        API çağrılarını durduran `QuotaExceededError` kilidi bilgisi gösterilir.
+        """
+        status = self.get_status()
+        target = container if container is not None else st
+
+        spent_try = float(status.get("harcanan_try", 0.0) or 0.0)
+        ceiling_try = float(status.get("tavan_try", MONTHLY_CEILING_TRY) or MONTHLY_CEILING_TRY)
+        ratio = min(1.0, max(0.0, spent_try / ceiling_try)) if ceiling_try > 0 else 1.0
+
+        target.markdown(
+            "<div style='font-size:0.78rem;font-weight:700;color:#1B365D;margin-bottom:0.25rem;'>"
+            f"💳 Aylık Kredi Kullanımı: <span style='color:#92400E;'>{spent_try:,.2f} TL</span>"
+            f" / <span style='color:#1B365D;'>{ceiling_try:,.0f} TL</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        target.progress(ratio)
+        target.caption(
+            f"Kur: 1 USD = {status.get('kur', USD_TO_TRY_RATE):,.2f} TL · "
+            f"Kalan: {status.get('kalan_try', 0.0):,.2f} TL · "
+            f"%{status.get('kalan_yuzde', 0.0):.1f} kaldı"
+        )
+
+        if status["kilitli"]:
+            target.error(
+                f"🔒 **Aylık Kota Tamamlandı!** {ceiling_try:,.0f} TL "
+                f"({status['aylik_butce_usd']:,.2f} USD) tavanına ulaşıldı. "
+                "Yeni API çağrıları güvenliğiniz için otomatik olarak **durduruldu**.",
+                icon="🛑",
+            )
+        elif ratio >= 0.80:
+            target.warning(
+                f"⚠️ Aylık kredisinin%{ratio * 100.0:.1f}'i kullanıldı. "
+                f"Kalan: {status.get('kalan_try', 0.0):,.2f} TL",
+                icon="⚠️",
+            )
         return status
