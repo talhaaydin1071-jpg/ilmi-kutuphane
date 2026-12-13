@@ -3956,6 +3956,8 @@ class SmartConverter:
             raise RuntimeError("Streamlit Secrets icinde GCP_SERVICE_ACCOUNT_JSON bulunamadi! Lutfen Service Account JSON ekleyin.")
 
         project_id = sa_dict.get("project_id")
+        if "private_key" in sa_dict and isinstance(sa_dict["private_key"], str):
+            sa_dict["private_key"] = sa_dict["private_key"].replace("\n", chr(10))
         creds = service_account.Credentials.from_service_account_info(
             sa_dict,
             scopes=["https://www.googleapis.com/auth/cloud-platform"],
