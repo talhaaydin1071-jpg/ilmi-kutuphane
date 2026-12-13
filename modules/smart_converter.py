@@ -66,11 +66,11 @@ MUKABELE_SYSTEM_PROMPT = (
 )
 
 GEMINI_OCR_MODEL = "gemini-2.5-flash"
-GEMINI_FAST_OCR_MODEL = "gemini-2.5-flash-lite"
+GEMINI_FAST_OCR_MODEL = "gemini-2.5-flash"
 GEMINI_OCR_MODELS = (GEMINI_OCR_MODEL, GEMINI_FAST_OCR_MODEL)
 
 # Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)
-CLOUD_TURBO_OCR_MODEL = "gemini-2.5-flash-lite"
+CLOUD_TURBO_OCR_MODEL = "gemini-2.5-flash"
 CLOUD_TURBO_DESCRIPTION = "⚡ Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)"
 OCR_RENDER_DPI = 150
 OCR_JPEG_QUALITY = 80
@@ -3918,7 +3918,7 @@ class SmartConverter:
         max_workers: int = 20,
         chunk_size: int = 32,
         use_checkpoint: bool = True,
-        model: str = "gemini-2.5-flash-lite",
+        model: str = "gemini-2.5-flash",
         progress_callback=None,
         **kwargs,
     ):

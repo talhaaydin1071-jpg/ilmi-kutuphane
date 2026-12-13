@@ -1960,7 +1960,7 @@ def _render_tab_batch_convert(
                     options=list(GEMINI_OCR_MODELS),
                     index=0,
                     format_func=lambda m: (
-                        "⚡ gemini-2.5-flash-lite (7/24 hızlı)"
+                        "⚡ gemini-2.5-flash (7/24 hızlı)"
                         if m == GEMINI_FAST_OCR_MODEL
                         else "☁️ gemini-2.5-flash (Tier-1)"
                     ),
