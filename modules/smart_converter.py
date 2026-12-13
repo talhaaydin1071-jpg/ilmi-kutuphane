@@ -1,4 +1,4 @@
-"""Akıllı Hibrit Dönüştürücü ve Şüpheli Kelime Yakalayıcı (SmartConverter).
+﻿"""Akıllı Hibrit Dönüştürücü ve Şüpheli Kelime Yakalayıcı (SmartConverter).
 
 Desteklenen 0 Kotalı Yerel Formatlar:
 - Şamile (el-Mektebetü'ş-Şâmile) `.htm` / `.html`: Otomatik `utf-8` ve
@@ -4014,7 +4014,7 @@ class SmartConverter:
         total_in, total_out, rate_waits = 0, 0, 0
         t_start = time.time()
 
-        pages_to_run = [p_idx for p_idx in range(start_page - 1, end_page) if p_idx not in done_pages]
+        pages_to_run = list(range(start_page, end_page + 1))
         for i in range(0, len(pages_to_run), chunk_size):
             batch_pnos = pages_to_run[i : i + chunk_size]
             rendered = []
