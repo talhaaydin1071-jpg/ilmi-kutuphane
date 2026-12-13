@@ -52,7 +52,10 @@ from modules.llm_formatter import (
 )
 from modules.quota_guard import QuotaGuard
 from modules.smart_converter import (
+    BASEER_DEFAULT_MODEL,
+    BASEER_DEFAULT_WORKERS,
     EVREN_DEFAULT_MODEL,
+    EVREN_DEFAULT_WORKERS,
     GEMINI_OCR_MODEL,
     LOCAL_ZERO_QUOTA_EXTENSIONS,
     SmartConverter,
@@ -1442,6 +1445,12 @@ def run_batch_convert_and_archive(
     row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ocr_engine: str = "gemini",
     evren_model: str = EVREN_DEFAULT_MODEL,
+    evren_workers: int = EVREN_DEFAULT_WORKERS,
+    gemini_model: str = GEMINI_OCR_MODEL,
+    gemini_workers: int = 20,
+    baseer_url: str = "",
+    baseer_model: str = BASEER_DEFAULT_MODEL,
+    baseer_workers: int = BASEER_DEFAULT_WORKERS,
 ) -> Dict[str, Any]:
     """Yüksek Hızlı Toplu Bağımsız Kitap Çeviri ve Arşivleme Motoru (0 Gemini Künye Kotası).
 
@@ -1608,6 +1617,8 @@ def run_batch_convert_and_archive(
                         engine_ready = bool(converter.evren_api_keys or converter.gemini_api_keys)
                     elif engine_sel == "dual":
                         engine_ready = bool(converter.evren_api_keys and converter.gemini_api_keys)
+                    elif engine_sel == "baseer":
+                        engine_ready = bool((baseer_url or converter.baseer_gpu_url or "").strip())
                     else:
                         engine_ready = quota_guard.is_quota_available() and bool(
                             (gemini_api_key or "").strip()
@@ -1650,6 +1661,7 @@ def run_batch_convert_and_archive(
                             end_page=pdf_info["total_pages"],
                             filename=fname,
                             model=evren_model,
+                            max_workers=evren_workers,
                             progress_callback=_on_batch_pdf_ocr,
                         )
                     elif engine_sel == "dual":
@@ -1659,6 +1671,20 @@ def run_batch_convert_and_archive(
                             end_page=pdf_info["total_pages"],
                             filename=fname,
                             evren_model=evren_model,
+                            evren_workers=evren_workers,
+                            gemini_model=gemini_model,
+                            gemini_workers=gemini_workers,
+                            progress_callback=_on_batch_pdf_ocr,
+                        )
+                    elif engine_sel == "baseer":
+                        conv_res = converter.convert_scanned_pdf_with_baseer(
+                            pdf_bytes=fbytes,
+                            start_page=1,
+                            end_page=pdf_info["total_pages"],
+                            filename=fname,
+                            base_url=baseer_url or converter.baseer_gpu_url,
+                            model=baseer_model,
+                            max_workers=baseer_workers,
                             progress_callback=_on_batch_pdf_ocr,
                         )
                     else:
@@ -1667,6 +1693,8 @@ def run_batch_convert_and_archive(
                             start_page=1,
                             end_page=pdf_info["total_pages"],
                             filename=fname,
+                            max_workers=gemini_workers,
+                            model=gemini_model,
                             progress_callback=_on_batch_pdf_ocr,
                         )
             else:

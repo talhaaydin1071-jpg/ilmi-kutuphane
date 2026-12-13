@@ -4,6 +4,7 @@ client_secret*.json
 service_account*.json
 ayarlar.json
 kullanim_kotasi.json
+evren_kredi_durumu.json
 STREAMLIT_SECRETS_KOPYALA.txt
 .streamlit/secrets.toml
 .env

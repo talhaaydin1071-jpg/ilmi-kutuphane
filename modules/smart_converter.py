@@ -66,6 +66,8 @@ MUKABELE_SYSTEM_PROMPT = (
 )
 
 GEMINI_OCR_MODEL = "gemini-2.5-flash"
+GEMINI_FAST_OCR_MODEL = "gemini-2.5-flash-lite"
+GEMINI_OCR_MODELS = (GEMINI_OCR_MODEL, GEMINI_FAST_OCR_MODEL)
 OCR_RENDER_DPI = 150
 OCR_JPEG_QUALITY = 80
 DEFAULT_OCR_MAX_WORKERS = 20
@@ -88,6 +90,15 @@ EVREN_HTTP_TIMEOUT_SEC = 60.0
 EVREN_CONCURRENCY_429_WAIT_SEC = 2.0
 DUAL_GEMINI_FREE_WORKERS = 4
 KEY_COOLDOWN_SEC = 60.0
+
+# Baseer Ultra GPU OCR (Colab L4/A100, harici OpenAI uyumlu uç)
+BASEER_DEFAULT_MODEL = "baseer-ultra"
+BASEER_DEFAULT_WORKERS = 20
+BASEER_MAX_WORKERS = 32
+BASEER_HTTP_TIMEOUT_SEC = 120.0
+BASEER_RETRY_429_WAIT_SEC = 2.0
+BASEER_SEED_SPECS: List[Tuple[str, Optional[str]]] = [("baseer", None)]
+BASEER_SAVE_SPECS: List[Tuple[str, Optional[str]]] = [("baseer", None)]
 
 # Motor bazlı checkpoint önbellekleri: (etiket, motor filtresi). "" = ana (önceki Tier-1) kayıt.
 EVREN_FAST_SEED_SPECS: List[Tuple[str, Optional[str]]] = [("evren", None), ("", None)]
@@ -512,6 +523,90 @@ def _strip_code_fences(text: str) -> str:
         cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```$", "", cleaned).strip()
     return cleaned
+
+
+def normalize_baseer_url(raw_url: str) -> str:
+    """Baseer Colab URL'sini OpenAI uyumlu `.../v1` taban adresine dönüştürür."""
+    url = (raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "https://" + url
+    if url.endswith("/chat/completions"):
+        url = url[: -len("/chat/completions")]
+    if url.endswith("/v1"):
+        return url
+    if "/v1/" in url:
+        return url.split("/v1/", 1)[0] + "/v1"
+    return url + "/v1"
+
+
+def test_baseer_connection(raw_url: str, timeout_sec: float = 15.0) -> Tuple[bool, str]:
+    """Baseer GPU URL'sine `/models` ve kısa bir sohbet isteğiyle bağlantı testi yapar."""
+    base_url = normalize_baseer_url(raw_url)
+    if not base_url:
+        return False, "Baseer GPU URL boş. Colab L4/A100 OpenAI uyumlu adresini girin."
+    try:
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {os.getenv('BASEER_API_KEY', 'baseer')}",
+            "Accept": "application/json",
+        }
+        model_name = os.getenv("BASEER_MODEL", BASEER_DEFAULT_MODEL)
+        with httpx.Client(timeout=timeout_sec, headers=headers) as client:
+            models_resp = client.get(f"{base_url}/models")
+            if models_resp.status_code < 400:
+                models: List[str] = []
+                try:
+                    data = models_resp.json()
+                    for item in data.get("data", []) if isinstance(data, dict) else []:
+                        if isinstance(item, dict) and item.get("id"):
+                            models.append(str(item["id"]))
+                except Exception:
+                    pass
+                detail = f"HTTP {models_resp.status_code}"
+                if models:
+                    detail += f" · modeller: {', '.join(models[:5])}"
+                return True, f"✅ Baseer GPU bağlantısı hazır ({detail})."
+
+            chat_resp = client.post(
+                f"{base_url}/chat/completions",
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "temperature": 0.0,
+                    "max_tokens": 4,
+                },
+            )
+            if chat_resp.status_code < 400:
+                return True, f"✅ Baseer GPU sohbet ucu yanıt verdi (HTTP {chat_resp.status_code})."
+            return (
+                False,
+                f"❌ Baseer yanıtı: /models HTTP {models_resp.status_code}, "
+                f"/chat/completions HTTP {chat_resp.status_code}: {(chat_resp.text or '')[:220]}",
+            )
+    except Exception as exc:
+        return False, f"❌ Baseer bağlantı hatası: {type(exc).__name__}: {exc}"
+
+
+def verify_book_metadata_with_ai(
+    book_title: str,
+    sample_text: str = "",
+    evren_api_keys: Any = None,
+    gemini_api_key: Any = None,
+    timeout_sec: float = 60.0,
+) -> Dict[str, Any]:
+    """Künye doğrulayıcıyı uygun yardımcı modülden (`modules.metadata_verifier`) çalıştırır."""
+    from modules.metadata_verifier import verify_book_metadata_with_ai as _verify
+
+    return _verify(
+        book_title=book_title,
+        sample_text=sample_text,
+        evren_api_keys=evren_api_keys,
+        gemini_api_key=gemini_api_key,
+        timeout_sec=timeout_sec,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1686,6 +1781,8 @@ class SmartConverter:
         quota_guard: QuotaGuard,
         gemini_api_key: Optional[str] = None,
         evren_api_keys: Optional[Any] = None,
+        baseer_gpu_url: Optional[str] = None,
+        evren_credit_tracker: Optional[Any] = None,
     ) -> None:
         self.quota_guard = quota_guard
         # Gemini ve EVREN alanları alt alta / virgülle ayrılmış çoklu anahtar kabul eder
@@ -1696,9 +1793,27 @@ class SmartConverter:
         self.evren_api_keys: List[str] = parse_api_key_list(
             evren_api_keys if evren_api_keys else os.getenv("EVREN_API_KEY", "")
         )
+        self.baseer_gpu_url = normalize_baseer_url(
+            baseer_gpu_url if baseer_gpu_url else os.getenv("BASEER_GPU_URL", "")
+        )
+        self.evren_credit_tracker = evren_credit_tracker
         self._tls = threading.local()
         self._evren_reasoning_unsupported = False
         self._gemini_plain_cfg = False
+
+    def _record_evren_credit(self, res: Dict[str, Any]) -> None:
+        """EVREN okuması başarılıysa kredi/sayfa/token sayacına işler (Gemini yedeği hariç)."""
+        tracker = self.evren_credit_tracker
+        if tracker is None:
+            return
+        try:
+            tracker.record_usage(
+                pages=1,
+                prompt_tokens=int(res.get("prompt_tokens", 0) or 0),
+                completion_tokens=int(res.get("candidates_tokens", 0) or 0),
+            )
+        except Exception:
+            pass
 
     def _get_genai_client(self) -> Any:
         if not self.gemini_api_key:
@@ -2043,10 +2158,13 @@ class SmartConverter:
             img.save(buf, format="JPEG", quality=jpg_quality, optimize=True)
             return buf.getvalue()
 
-    def _resolve_ocr_model_and_config(self, types_mod: Any) -> Tuple[str, Any]:
-        """`gemini-2.5-flash` modeli için birincil (`thinking_budget=0` destekli) ve yedek
-        (yalın `temperature=0.0`) yapılandırmayı hazırlar. Model adı her zaman `gemini-2.5-flash` kalır.
+    def _resolve_ocr_model_and_config(
+        self, types_mod: Any, model: str = GEMINI_OCR_MODEL
+    ) -> Tuple[str, Any]:
+        """Gemini 2.5 Flash / Flash-Lite için birincil (`thinking_budget=0` destekli) ve
+        yedek (yalın `temperature=0.0`) yapılandırmayı hazırlar.
         """
+        model_name = (model or GEMINI_OCR_MODEL).strip() or GEMINI_OCR_MODEL
         if hasattr(types_mod, "ThinkingConfig"):
             try:
                 cfg = types_mod.GenerateContentConfig(
@@ -2054,7 +2172,7 @@ class SmartConverter:
                     temperature=0.0,
                     thinking_config=types_mod.ThinkingConfig(thinking_budget=0),
                 )
-                return GEMINI_OCR_MODEL, cfg
+                return model_name, cfg
             except Exception:
                 pass
         try:
@@ -2063,13 +2181,13 @@ class SmartConverter:
                 temperature=0.0,
                 thinking_config={"thinking_budget": 0},
             )
-            return GEMINI_OCR_MODEL, cfg
+            return model_name, cfg
         except Exception:
             cfg_plain = types_mod.GenerateContentConfig(
                 system_instruction=MUKABELE_SYSTEM_PROMPT,
                 temperature=0.0,
             )
-            return GEMINI_OCR_MODEL, cfg_plain
+            return model_name, cfg_plain
 
     def _get_checkpoint_dir(self) -> Path:
         """Geçici OCR paket (checkpoint) dosyalarının kaydedileceği klasörü döndürür."""
@@ -2084,7 +2202,7 @@ class SmartConverter:
     def _get_checkpoint_paths(
         self, pdf_bytes: bytes, engine_tag: str = ""
     ) -> Tuple[str, Path, Path]:
-        """Ana (`""`) veya motor bazlı (`"evren"`, `"gemini"`) checkpoint dosya yollarını döndürür."""
+        """Ana (`""`) veya motor bazlı (`"evren"`, `"gemini"`, `"baseer"`) checkpoint dosya yollarını döndürür."""
         sha_short = hashlib.sha256(pdf_bytes).hexdigest()[:24]
         ckpt_dir = self._get_checkpoint_dir()
         suffix = f"_{engine_tag}" if engine_tag else ""
@@ -2098,7 +2216,8 @@ class SmartConverter:
         self, pdf_bytes: bytes, engine_tag: str = "", engine_filter: Optional[str] = None
     ) -> Dict[int, Dict[str, Any]]:
         """Checkpoint dosyasındaki geçerli (zaman aşımı olmayan) sayfaları okur.
-        `engine_filter`: `"evren"` yalnız EVREN okumaları, `"gemini"` Gemini/eski kayıtlar, `None` hepsi.
+        `engine_filter`: `"evren"` yalnız EVREN, `"gemini"` Gemini/eski, `"baseer"` Baseer
+        okumaları; `None` hepsi.
         """
         _, ckpt_json_path, _ = self._get_checkpoint_paths(pdf_bytes, engine_tag)
         loaded: Dict[int, Dict[str, Any]] = {}
@@ -2123,6 +2242,8 @@ class SmartConverter:
                 continue
             if engine_filter == "gemini" and low_engine and "gemini" not in low_engine:
                 continue
+            if engine_filter == "baseer" and "baseer" not in low_engine:
+                continue
             loaded[int(k_str)] = {
                 "markdown": md_saved,
                 "timed_out": False,
@@ -2137,7 +2258,9 @@ class SmartConverter:
         end_page: Optional[int] = None,
         engine_key: str = "gemini",
     ) -> Dict[str, Any]:
-        """Seçilen motor (`gemini`, `evren`, `dual`) için diskte hazır sayfa sayısını özetler."""
+        """Seçilen motor (`gemini`, `gemini_lite`, `evren`, `dual`, `baseer`) için diskte
+        hazır sayfa sayısını özetler.
+        """
         s_p = max(1, int(start_page or 1))
         e_p = int(end_page) if end_page else 10**7
 
@@ -2161,6 +2284,13 @@ class SmartConverter:
                 "has_checkpoint": (n_ev + n_gm) > 0,
                 "saved_pages_in_range": min(n_ev, n_gm),
                 "detail": f"EVREN {n_ev} · GEMINI {n_gm} sayfa",
+            }
+        if engine_key == "baseer":
+            n_bs = _count(BASEER_SEED_SPECS)
+            return {
+                "has_checkpoint": n_bs > 0,
+                "saved_pages_in_range": n_bs,
+                "detail": f"{n_bs} sayfa (Baseer GPU)",
             }
         n_main = _count([("", None)])
         return {
@@ -2205,8 +2335,8 @@ class SmartConverter:
     def clear_ocr_checkpoint(
         self, pdf_bytes: bytes, engine_tags: Optional[Tuple[str, ...]] = None
     ) -> None:
-        """Belirtilen PDF için ana ve motor bazlı (EVREN / Gemini) checkpoint dosyalarını temizler."""
-        tags = engine_tags if engine_tags is not None else ("", "evren", "gemini")
+        """Belirtilen PDF için ana ve motor bazlı (EVREN / Gemini / Baseer) checkpoint dosyalarını temizler."""
+        tags = engine_tags if engine_tags is not None else ("", "evren", "gemini", "baseer")
         for tag in tags:
             _, ckpt_json_path, partial_md_path = self._get_checkpoint_paths(pdf_bytes, tag)
             for p in (ckpt_json_path, partial_md_path):
@@ -2268,6 +2398,7 @@ class SmartConverter:
         chunk_size: int = OCR_BATCH_GROUP_SIZE,
         max_in_flight: int = OCR_BATCH_GROUP_SIZE,
         use_checkpoint: bool = True,
+        model: str = GEMINI_OCR_MODEL,
         progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """KİLİTLENMEZ (ZERO-DEADLOCK) TIER-1 PARALEL OCR MOTORU:
@@ -2302,6 +2433,8 @@ class SmartConverter:
                 "bölümünden GEMINI_API_KEY değerini girin."
             )
 
+        model_name = (model or GEMINI_OCR_MODEL).strip() or GEMINI_OCR_MODEL
+
         from google import genai
         from google.genai import types
 
@@ -2319,7 +2452,7 @@ class SmartConverter:
         target_page_numbers = list(range(s_page, e_page + 1))
         total_selected = len(target_page_numbers)
 
-        _, primary_cfg = self._resolve_ocr_model_and_config(types)
+        _, primary_cfg = self._resolve_ocr_model_and_config(types, model_name)
         plain_cfg = types.GenerateContentConfig(
             system_instruction=MUKABELE_SYSTEM_PROMPT,
             temperature=0.0,
@@ -2447,7 +2580,7 @@ class SmartConverter:
                 cfg_to_use = plain_cfg if use_plain_cfg_flag[0] else primary_cfg
                 try:
                     response = client.models.generate_content(
-                        model=GEMINI_OCR_MODEL,
+                        model=model_name,
                         contents=parts,
                         config=cfg_to_use,
                     )
@@ -2464,7 +2597,7 @@ class SmartConverter:
                         use_plain_cfg_flag[0] = True
                         try:
                             response = client.models.generate_content(
-                                model=GEMINI_OCR_MODEL,
+                                model=model_name,
                                 contents=parts,
                                 config=plain_cfg,
                             )
@@ -2648,7 +2781,7 @@ class SmartConverter:
                             last_error_text = err_detail
                             _emit_progress(first_pno, 0.0)
                             raise RuntimeError(
-                                f"Gemini OCR Başlangıç / API Hatası (Sayfa {first_pno}, Model: {GEMINI_OCR_MODEL}): {err_detail}"
+                                f"Gemini OCR Başlangıç / API Hatası (Sayfa {first_pno}, Model: {model_name}): {err_detail}"
                             ) from first_exc
                         _record_success_result(first_res)
                         remaining_in_group = group_jpegs[1:]
@@ -2732,7 +2865,7 @@ class SmartConverter:
         return {
             "pages": pages,
             "method": (
-                f"{GEMINI_OCR_MODEL} Tier-1 Paralel OCR "
+                f"{model_name} Tier-1 Paralel OCR "
                 f"({dpi} DPI Gri-JPEG q={OCR_JPEG_QUALITY}, {workers} Kanal, Grup={group_size})"
             ),
             "is_cloud_ocr": True,
@@ -2805,6 +2938,22 @@ class SmartConverter:
                 api_key=api_key, http_options={"timeout": OCR_HTTP_TIMEOUT_MS}
             )
             cache[api_key] = client
+        return client
+
+    def _get_baseer_client(self, base_url: str) -> Any:
+        """Baseer GPU (Colab L4/A100) OpenAI uyumlu ucu için thread-local istemci."""
+        cache = self._thread_cache("baseer_clients")
+        client = cache.get(base_url)
+        if client is None:
+            from openai import OpenAI
+
+            client = OpenAI(
+                api_key=os.getenv("BASEER_API_KEY", "baseer"),
+                base_url=base_url,
+                timeout=BASEER_HTTP_TIMEOUT_SEC,
+                max_retries=0,
+            )
+            cache[base_url] = client
         return client
 
     def _evren_ocr_endpoint_once(
@@ -2928,16 +3077,21 @@ class SmartConverter:
         }
 
     def _read_page_with_gemini_pool(
-        self, page_num: int, jpeg_bytes: bytes, gemini_pool: ApiKeyPool
+        self,
+        page_num: int,
+        jpeg_bytes: bytes,
+        gemini_pool: ApiKeyPool,
+        model: str = GEMINI_OCR_MODEL,
     ) -> Dict[str, Any]:
-        """Sayfayı ücretsiz Gemini anahtar havuzuyla (`gemini-2.5-flash`) okur; dakikalık limitte
-        anahtarı beklemeye alır, kredi/günlük kota bitince sıradaki anahtara geçer.
+        """Sayfayı ücretsiz Gemini anahtar havuzuyla (`gemini-2.5-flash` veya Flash-Lite) okur;
+        dakikalık limitte anahtarı beklemeye alır, kredi/günlük kota bitince sıradaki anahtara geçer.
         """
         from google.genai import types
 
+        model_name = (model or GEMINI_OCR_MODEL).strip() or GEMINI_OCR_MODEL
         thinking_cfg: Any = None
         try:
-            _, thinking_cfg = self._resolve_ocr_model_and_config(types)
+            _, thinking_cfg = self._resolve_ocr_model_and_config(types, model_name)
         except Exception:
             thinking_cfg = None
         plain_cfg = types.GenerateContentConfig(
@@ -2966,7 +3120,7 @@ class SmartConverter:
             t0 = time.perf_counter()
             try:
                 response = client.models.generate_content(
-                    model=GEMINI_OCR_MODEL, contents=parts, config=cfg
+                    model=model_name, contents=parts, config=cfg
                 )
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
@@ -2995,7 +3149,7 @@ class SmartConverter:
                 "prompt_tokens": int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0,
                 "candidates_tokens": int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0,
                 "jpeg_bytes_len": len(jpeg_bytes),
-                "engine": f"Gemini/{GEMINI_OCR_MODEL}",
+                "engine": f"Gemini/{model_name}",
                 "key_label": f"Gemini {mask_api_key(key)}",
             }
 
@@ -3034,6 +3188,11 @@ class SmartConverter:
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
                 last_detail = detail
+                if is_evren_concurrency_limit_error(detail):
+                    # HTTP 429 "Eşzamanlı istek sınırınız doldu": 60 sn soğutma YOK;
+                    # anahtarı devre dışı bırakmadan 2 saniye sonra aynı anahtarla tekrar dene.
+                    time.sleep(EVREN_CONCURRENCY_429_WAIT_SEC)
+                    continue
                 kind = classify_api_error(exc)
                 if kind == "terms" and terms_retry.get(key, 0) < 1:
                     terms_retry[key] = terms_retry.get(key, 0) + 1
@@ -3043,10 +3202,6 @@ class SmartConverter:
                     evren_pool.mark_exhausted(key, detail)
                     continue
                 if kind == "cooldown":
-                    if is_evren_concurrency_limit_error(detail):
-                        # Eşzamanlı istek sınırı: anahtarı soğutma, kısa bekle ve aynı anahtarla tekrar dene
-                        time.sleep(EVREN_CONCURRENCY_429_WAIT_SEC)
-                        continue
                     evren_pool.mark_cooldown(key, KEY_COOLDOWN_SEC, detail)
                     continue
                 if kind == "transient" and transient_tries < 3:
@@ -3063,6 +3218,7 @@ class SmartConverter:
                     "key_label": f"EVREN {mask_api_key(key)}",
                 }
             )
+            self._record_evren_credit(res)
             return res
 
         if gemini_pool is not None and len(gemini_pool) > 0:
@@ -3084,6 +3240,86 @@ class SmartConverter:
             f"Sayfa {page_num}: Tüm EVREN anahtarları tükendi/kullanılamıyor ve yedek Gemini anahtarı yok. "
             f"Son hata: {last_detail or '-'} | {evren_pool.status_summary()}"
         )
+
+    def _read_page_with_baseer(
+        self,
+        page_num: int,
+        jpeg_bytes: bytes,
+        base_url: str,
+        model: str = BASEER_DEFAULT_MODEL,
+    ) -> Dict[str, Any]:
+        """Sayfayı harici OpenAI uyumlu Baseer Ultra GPU (Colab L4/A100) ucuyla okur."""
+        if not base_url:
+            raise ValueError(
+                "Baseer GPU URL tanımlı değil. Sol menüdeki 'Baseer GPU URL' kutusuna "
+                "Colab OpenAI uyumlu adresini girin."
+            )
+        client = self._get_baseer_client(base_url)
+        b64_img = base64.b64encode(jpeg_bytes).decode("ascii")
+        model_name = (model or BASEER_DEFAULT_MODEL).strip() or BASEER_DEFAULT_MODEL
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": STRICT_OCR_TRANSCRIBE_PROMPT.format(page=page_num)},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                    },
+                ],
+            }
+        ]
+
+        last_exc: Optional[Exception] = None
+        transient_tries = 0
+        for _ in range(5):
+            t0 = time.perf_counter()
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=0.0,
+                    max_tokens=8192,
+                )
+            except Exception as exc:
+                last_exc = exc
+                detail = f"{type(exc).__name__}: {exc}"
+                status = int(getattr(exc, "status_code", 0) or 0)
+                if status == 429 or "429" in detail or "eşzamanlı istek" in detail.lower():
+                    time.sleep(BASEER_RETRY_429_WAIT_SEC)
+                    continue
+                if transient_tries < 3 and classify_api_error(exc) == "transient":
+                    transient_tries += 1
+                    time.sleep(1.5 * transient_tries)
+                    continue
+                raise
+            latency = time.perf_counter() - t0
+            text = ""
+            try:
+                content = response.choices[0].message.content
+                if isinstance(content, list):
+                    text = "".join(
+                        str(part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "") or "")
+                        for part in content
+                    )
+                else:
+                    text = str(content or "")
+            except Exception:
+                text = ""
+            usage = getattr(response, "usage", None)
+            return {
+                "page_number": page_num,
+                "markdown": _strip_code_fences(text),
+                "api_latency_sec": latency,
+                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
+                "candidates_tokens": int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0,
+                "jpeg_bytes_len": len(jpeg_bytes),
+                "engine": f"Baseer/{model_name}",
+            }
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Sayfa {page_num}: Baseer GPU yanıtı alınamadı.")
 
     # ─────────────────────────────────────────────────────────────────────────
     # ORTAK ÇOK MOTORLU SAYFA OKUMA HAVUZU (32'li ANA-THREAD JPEG GRUBU + as_completed)
@@ -3160,6 +3396,8 @@ class SmartConverter:
                 return "evren" in eng
             if flt == "gemini":
                 return (not eng) or ("gemini" in eng)
+            if flt == "baseer":
+                return "baseer" in eng
             return True
 
         def _flush(tr: Dict[str, Any]) -> None:
@@ -3404,7 +3642,7 @@ class SmartConverter:
                 "EVREN OCR için sol menüdeki 'API & Bütçe' sekmesine en az bir EVREN (veya yedek Gemini) anahtarı girin."
             )
         model_name = (model or EVREN_DEFAULT_MODEL).strip() or EVREN_DEFAULT_MODEL
-        workers = max(1, min(int(max_workers or EVREN_DEFAULT_WORKERS), 10))
+        workers = max(1, min(int(max_workers or EVREN_DEFAULT_WORKERS), 32))
         evren_pool = ApiKeyPool(self.evren_api_keys, "EVREN")
         gemini_pool = ApiKeyPool(self.gemini_api_keys, "Gemini")
 
@@ -3461,6 +3699,85 @@ class SmartConverter:
             "suspicious_summary": find_suspicious_items(pages),
         }
 
+    def convert_scanned_pdf_with_baseer(
+        self,
+        pdf_bytes: bytes,
+        start_page: int = 1,
+        end_page: Optional[int] = None,
+        filename: str = "",
+        base_url: Optional[str] = None,
+        model: str = BASEER_DEFAULT_MODEL,
+        max_workers: int = BASEER_DEFAULT_WORKERS,
+        dpi: int = OCR_RENDER_DPI,
+        use_checkpoint: bool = True,
+        progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal).
+
+        Harici OpenAI uyumlu URL üzerinden çalışır. Paralel kanal sayısı 1-32 arasıdır;
+        varsayılan 20 kanaldır. Sayfalar 150 DPI Gri-JPEG olarak Baseer uç noktasına
+        gönderilir ve checkpoint `_baseer` etiketiyle ayrı tutulur.
+        """
+        base_url = normalize_baseer_url(base_url if base_url else self.baseer_gpu_url)
+        if not base_url:
+            raise ValueError(
+                "Baseer Ultra GPU OCR için sol menüdeki 'Baseer GPU URL' kutusuna "
+                "Colab L4/A100 OpenAI uyumlu adresini girin."
+            )
+        model_name = (model or BASEER_DEFAULT_MODEL).strip() or BASEER_DEFAULT_MODEL
+        workers = max(1, min(int(max_workers or BASEER_DEFAULT_WORKERS), BASEER_MAX_WORKERS))
+
+        def _reader(p_no: int, jpg: bytes) -> Dict[str, Any]:
+            return self._read_page_with_baseer(p_no, jpg, base_url, model_name)
+
+        run = self._run_multi_track_page_ocr(
+            pdf_bytes=pdf_bytes,
+            start_page=start_page,
+            end_page=end_page,
+            filename=filename,
+            tracks=[
+                {
+                    "tag": "baseer",
+                    "label": "BASEER",
+                    "model_label": model_name,
+                    "reader": _reader,
+                    "workers": workers,
+                    "seed_specs": BASEER_SEED_SPECS,
+                    "save_specs": BASEER_SAVE_SPECS,
+                    "pools": (),
+                }
+            ],
+            dpi=dpi,
+            use_checkpoint=use_checkpoint,
+            progress_callback=progress_callback,
+        )
+        tr = run["tracks"][0]
+        pages = [
+            {"page_number": p_no, "markdown": tr["done"][p_no]["markdown"]}
+            for p_no in run["target"]
+            if p_no in tr["done"]
+        ]
+        return {
+            "pages": pages,
+            "method": (
+                f"Baseer Ultra GPU OCR ({model_name}, Colab L4/A100, "
+                f"{workers} Kanal, {dpi} DPI Gri-JPEG q={OCR_JPEG_QUALITY})"
+            ),
+            "is_cloud_ocr": True,
+            "total_cost_usd": 0.0,
+            "total_input_tokens": tr["in_tok"],
+            "total_output_tokens": tr["out_tok"],
+            "resumed_from_checkpoint": tr["resumed"],
+            "timeout_pages_count": tr["timeouts"],
+            "key_events": run["events"],
+            "last_error": run["stats"]["last_error"],
+            "elapsed_sec": run["elapsed_sec"],
+            "pages_per_sec": round(tr["fresh"] / run["elapsed_sec"], 2) if tr["fresh"] else 0.0,
+            "rate_limit_429_count": run["cooldown_count"],
+            "stopped_due_to_quota": False,
+            "suspicious_summary": find_suspicious_items(pages),
+        }
+
     def convert_scanned_pdf_dual(
         self,
         pdf_bytes: bytes,
@@ -3470,6 +3787,7 @@ class SmartConverter:
         evren_model: str = EVREN_DEFAULT_MODEL,
         evren_workers: int = EVREN_DEFAULT_WORKERS,
         gemini_workers: int = DUAL_GEMINI_FREE_WORKERS,
+        gemini_model: str = GEMINI_OCR_MODEL,
         dpi: int = OCR_RENDER_DPI,
         use_checkpoint: bool = True,
         progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
@@ -3486,8 +3804,9 @@ class SmartConverter:
             raise ValueError("Çift motorlu mukabele için en az bir (ücretsiz) Gemini API anahtarı gerekir.")
 
         model_name = (evren_model or EVREN_DEFAULT_MODEL).strip() or EVREN_DEFAULT_MODEL
-        ev_workers = max(1, min(int(evren_workers or EVREN_DEFAULT_WORKERS), 10))
-        gm_workers = max(1, min(int(gemini_workers or DUAL_GEMINI_FREE_WORKERS), 10))
+        gemini_model_name = (gemini_model or GEMINI_OCR_MODEL).strip() or GEMINI_OCR_MODEL
+        ev_workers = max(1, min(int(evren_workers or EVREN_DEFAULT_WORKERS), 32))
+        gm_workers = max(1, min(int(gemini_workers or DUAL_GEMINI_FREE_WORKERS), 32))
         evren_pool = ApiKeyPool(self.evren_api_keys, "EVREN")
         gemini_pool = ApiKeyPool(self.gemini_api_keys, "Gemini")
 
@@ -3495,7 +3814,7 @@ class SmartConverter:
             return self._read_page_with_evren_failover(p_no, jpg, model_name, evren_pool, gemini_pool)
 
         def _gemini_reader(p_no: int, jpg: bytes) -> Dict[str, Any]:
-            return self._read_page_with_gemini_pool(p_no, jpg, gemini_pool)
+            return self._read_page_with_gemini_pool(p_no, jpg, gemini_pool, gemini_model_name)
 
         run = self._run_multi_track_page_ocr(
             pdf_bytes=pdf_bytes,
@@ -3516,7 +3835,7 @@ class SmartConverter:
                 {
                     "tag": "gemini",
                     "label": "GEMINI",
-                    "model_label": GEMINI_OCR_MODEL,
+                    "model_label": gemini_model_name,
                     "reader": _gemini_reader,
                     "workers": gm_workers,
                     "seed_specs": DUAL_GEMINI_SEED_SPECS,
@@ -3589,7 +3908,7 @@ class SmartConverter:
         return {
             "pages": pages,
             "method": (
-                f"Çift Motorlu Mukabele (EVREN {model_name} {ev_workers} kanal + Gemini {GEMINI_OCR_MODEL} "
+                f"Çift Motorlu Mukabele (EVREN {model_name} {ev_workers} kanal + Gemini {gemini_model_name} "
                 f"{gm_workers} kanal, {dpi} DPI Gri-JPEG)"
             ),
             "is_cloud_ocr": True,

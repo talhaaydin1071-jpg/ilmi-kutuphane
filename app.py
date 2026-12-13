@@ -37,6 +37,8 @@ _MODULE_ORDER = (
     "modules.quota_guard",
     "modules.drive_lookup",
     "modules.smart_converter",
+    "modules.metadata_verifier",
+    "modules.evren_credit",
     "modules.llm_formatter",
     "modules.mukabele_ui",
     "modules.century_archiver",
@@ -65,17 +67,25 @@ from modules.llm_formatter import (
     default_arabic_volume_name,
 )
 from modules.mukabele_ui import render_mukabele_screen
+from modules.evren_credit import EvrenCreditTracker
+from modules.metadata_verifier import verify_book_metadata_with_ai
 from modules.quota_guard import DEFAULT_MONTHLY_BUDGET_USD, QuotaGuard
 from modules.smart_converter import (
+    BASEER_DEFAULT_MODEL,
+    BASEER_DEFAULT_WORKERS,
     EVREN_DEFAULT_MODEL,
     EVREN_DEFAULT_WORKERS,
     EVREN_OCR_MODELS,
+    GEMINI_FAST_OCR_MODEL,
+    GEMINI_OCR_MODEL,
+    GEMINI_OCR_MODELS,
     SmartConverter,
     analyze_pdf,
     detect_word_format,
     mask_api_key,
     natural_sort_key,
     parse_api_key_list,
+    test_baseer_connection,
 )
 from modules.storage_manager import (
     DEFAULT_CLIENT_SECRET_FILE,
@@ -461,6 +471,16 @@ def _ensure_persistent_session_defaults() -> Dict[str, Any]:
     elif "cfg_evren_keys" not in st.session_state:
         st.session_state["cfg_evren_keys"] = ""
 
+    if not st.session_state.get("cfg_baseer_url") and persisted.get("baseer_gpu_url"):
+        st.session_state["cfg_baseer_url"] = persisted.get("baseer_gpu_url", "")
+    elif "cfg_baseer_url" not in st.session_state:
+        st.session_state["cfg_baseer_url"] = ""
+
+    if not st.session_state.get("cfg_baseer_model") and persisted.get("baseer_model"):
+        st.session_state["cfg_baseer_model"] = persisted.get("baseer_model", BASEER_DEFAULT_MODEL)
+    elif "cfg_baseer_model" not in st.session_state:
+        st.session_state["cfg_baseer_model"] = BASEER_DEFAULT_MODEL
+
     if "cfg_monthly_budget" not in st.session_state:
         st.session_state["cfg_monthly_budget"] = float(
             persisted.get("aylik_butce_usd", DEFAULT_MONTHLY_BUDGET_USD)
@@ -569,6 +589,9 @@ def _store_conversion_job(
 
     st.session_state.pop("mukabele_selected_idx", None)
     st.session_state.pop("last_archive_result", None)
+    st.session_state["mukabele_meta_version"] = (
+        int(st.session_state.get("mukabele_meta_version", 0) or 0) + 1
+    )
 
     st.session_state["active_conversion_job"] = {
         "filename": filename,
@@ -597,6 +620,275 @@ def _store_conversion_job(
     )
 
 
+def _first_pages_sample(
+    pages: List[Dict[str, Any]], max_pages: int = 2, max_chars: int = 14000
+) -> str:
+    """Künye doğrulaması için eserin ilk 2 sayfasından temiz bir metin örneği üretir."""
+    chunks: List[str] = []
+    for idx, page in enumerate(pages[:max_pages]):
+        text = str(page.get("markdown") or page.get("text") or "").strip()
+        if not text:
+            continue
+        page_no = page.get("page_number", idx + 1)
+        chunks.append(f"[Sayfa {page_no}]\n{text[:7000]}")
+    return "\n\n---\n\n".join(chunks)[:max_chars]
+
+
+def _verify_metadata_for_pages(
+    filename: str,
+    pages: List[Dict[str, Any]],
+    evren_api_keys: Any,
+    gemini_api_key: Any,
+    base_meta: Optional[Dict[str, Any]] = None,
+    title_hint: str = "",
+) -> Dict[str, Any]:
+    """Yerel regex künyesini AI doğrulamasıyla birleştirir; hata durumunda yerel künyeyi korur."""
+    base = dict(
+        base_meta
+        or extract_metadata_from_content_regex(filename=filename, pages=pages)
+    )
+    title = (
+        (title_hint or "").strip()
+        or str(base.get("kitap_adi_arapca") or "").strip()
+        or str(base.get("kitap_adi_turkce") or "").strip()
+        or Path(filename).stem
+    )
+    result = verify_book_metadata_with_ai(
+        book_title=title,
+        sample_text=_first_pages_sample(pages),
+        evren_api_keys=evren_api_keys,
+        gemini_api_key=gemini_api_key,
+    )
+    merged = dict(base)
+    merged["_ai_verified"] = bool(result.get("ok"))
+    merged["_ai_source"] = str(result.get("source") or "")
+    merged["_ai_error"] = str(result.get("error") or "")
+    if result.get("ok"):
+        if result.get("kitap_adi_ar"):
+            merged["kitap_adi_arapca"] = str(result["kitap_adi_ar"]).strip()
+        if result.get("muellif_ar"):
+            merged["muellif"] = str(result["muellif_ar"]).strip()
+        if result.get("vefat_hicri") not in (None, ""):
+            merged["vefat_hicri"] = result["vefat_hicri"]
+        if result.get("vefat_miladi") not in (None, ""):
+            merged["vefat_miladi"] = result["vefat_miladi"]
+        if int(result.get("hicri_asir", 0) or 0) > 0:
+            merged["hicri_asir"] = int(result["hicri_asir"])
+        if int(result.get("miladi_yy", 0) or 0) > 0:
+            merged["miladi_yy"] = int(result["miladi_yy"])
+        if result.get("asir_klasoru"):
+            merged["_ai_asir_klasoru"] = result["asir_klasoru"]
+    merged["kitap_adi"] = build_bilingual_title_prefix(merged)
+    return merged
+
+
+def _merge_ai_into_edited_metadata(
+    edited: Dict[str, Any], ai_meta: Dict[str, Any], original: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Kullanıcının elle değiştirmediği alanlarda AI künyesini öncelikli uygular."""
+    merged = dict(edited)
+    if not ai_meta.get("_ai_verified"):
+        return merged
+    keys = (
+        "kitap_adi_arapca",
+        "muellif",
+        "vefat_hicri",
+        "vefat_miladi",
+        "hicri_asir",
+        "miladi_yy",
+    )
+    unknown = {"", "-", "?", "Belirsiz", "Bilinmiyor", "Müellifi Belirsiz", "0", 0, None}
+    for key in keys:
+        ai_val = ai_meta.get(key)
+        if ai_val in unknown:
+            continue
+        cur_val = merged.get(key)
+        orig_val = original.get(key)
+        if cur_val in unknown or str(cur_val).strip() == str(orig_val).strip():
+            merged[key] = ai_val
+    merged["kitap_adi"] = build_bilingual_title_prefix(merged)
+    merged["_ai_verified"] = True
+    merged["_ai_source"] = ai_meta.get("_ai_source", "")
+    return merged
+
+
+def _render_direct_archive_preview(
+    pending: Dict[str, Any], archiver: CenturyArchiver
+) -> None:
+    """Doğrudan arşivleme öncesinde AI künyesini düzenlenebilir kutularda gösterir."""
+    meta = dict(pending.get("metadata") or {})
+    filename = str(pending.get("filename") or "Eser")
+    pages = pending.get("pages") or []
+    direct_meta_slot = (
+        f"{pending.get('sha256', '')}_{int(pending.get('meta_version', 0) or 0)}"
+    )
+
+    with st.container(border=True):
+        st.markdown(
+            f"<div style='font-size:1.02rem;font-weight:700;color:#1B365D;'>"
+            f"🏷️ Kayıt Öncesi Künye Doğrulaması — {html.escape(filename)}</div>",
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            "Google Drive'a yazmadan önce eserin Arapça adı, müellifi ve Hicrî vefat yılı "
+            "EVREN DeepSeek (yedek: Gemini) ile doğrulandı. Aşağıdaki alanları düzenleyebilirsiniz."
+        )
+        if meta.get("_ai_verified"):
+            st.success(
+                f"🤖 AI künye doğrulaması tamamlandı ({meta.get('_ai_source') or 'AI'}). "
+                f"Hesaplanan asır klasörü: `{meta.get('_ai_asir_klasoru') or '-'}`"
+            )
+        else:
+            st.warning(
+                "AI doğrulaması yapılamadı; yerel künye gösteriliyor. "
+                f"{(meta.get('_ai_error') or '')[:300]}"
+            )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            kitap_ar = st.text_input(
+                "Eser Adı (Arapça)",
+                value=str(meta.get("kitap_adi_arapca", "")),
+                key=f"direct_meta_ar_{direct_meta_slot}",
+            )
+            kitap_tr = st.text_input(
+                "Eser Adı (Türkçe / Transliterasyon)",
+                value=str(
+                    meta.get("kitap_adi_turkce") or meta.get("kitap_adi") or ""
+                ),
+                key=f"direct_meta_tr_{direct_meta_slot}",
+            )
+            muellif = st.text_input(
+                "Müellif",
+                value=str(meta.get("muellif", "")),
+                key=f"direct_meta_author_{direct_meta_slot}",
+            )
+        with c2:
+            vh_col, vm_col = st.columns(2)
+            with vh_col:
+                vefat_hicri = st.text_input(
+                    "Vefat (Hicrî)",
+                    value=str(meta.get("vefat_hicri", "Belirsiz")),
+                    key=f"direct_meta_vh_{direct_meta_slot}",
+                )
+            with vm_col:
+                vefat_miladi = st.text_input(
+                    "Vefat (Miladî)",
+                    value=str(meta.get("vefat_miladi", "Belirsiz")),
+                    key=f"direct_meta_vm_{direct_meta_slot}",
+                )
+            ha_col, my_col, cno_col = st.columns(3)
+            with ha_col:
+                hicri_asir = int(
+                    st.number_input(
+                        "Hicrî Asır",
+                        min_value=0,
+                        max_value=20,
+                        value=max(0, min(20, int(meta.get("hicri_asir", 0) or 0))),
+                        key=f"direct_meta_ha_{direct_meta_slot}",
+                    )
+                )
+            with my_col:
+                miladi_yy = int(
+                    st.number_input(
+                        "Miladî Yüzyıl",
+                        min_value=0,
+                        max_value=25,
+                        value=max(0, min(25, int(meta.get("miladi_yy", 0) or 0))),
+                        key=f"direct_meta_my_{direct_meta_slot}",
+                    )
+                )
+            with cno_col:
+                cilt_no = int(
+                    st.number_input(
+                        "Cilt No",
+                        min_value=1,
+                        max_value=500,
+                        value=max(1, int(meta.get("cilt_no", 1) or 1)),
+                        key=f"direct_meta_cilt_{pending.get('sha256', '')}",
+                    )
+                )
+
+        edited_meta = {
+            "kitap_adi_arapca": kitap_ar.strip(),
+            "kitap_adi_turkce": kitap_tr.strip() or "İsimsiz Eser",
+            "muellif": muellif.strip() or "Müellifi Belirsiz",
+            "vefat_hicri": vefat_hicri.strip() or "Belirsiz",
+            "vefat_miladi": vefat_miladi.strip() or "Belirsiz",
+            "hicri_asir": hicri_asir,
+            "miladi_yy": miladi_yy,
+            "cilt_no": cilt_no,
+            "cilt_adi_arapca": default_arabic_volume_name(cilt_no),
+            "cok_ciltli": cilt_no > 1,
+        }
+        edited_meta["kitap_adi"] = build_bilingual_title_prefix(edited_meta)
+
+        preview = archiver.preview_target_folders(edited_meta)
+        st.caption(
+            f"📁 Hedef Konum: `{preview.get('relative_path') or (preview['century_folder_name'] + ' / ' + preview['md_filename'])}`"
+        )
+
+        btn_ai, btn_save, btn_cancel = st.columns([2.0, 1.8, 0.9])
+        with btn_ai:
+            if st.button(
+                "🤖 Yapay Zeka ile Künye & Vefat Tarihini Doğrula",
+                use_container_width=True,
+                key=f"direct_ai_verify_{pending.get('sha256', '')}",
+            ):
+                with st.spinner(
+                    "EVREN deepseek-v4.1-flash ile künye doğrulanıyor (yedek: Gemini 2.5 Flash)..."
+                ):
+                    pending["metadata"] = _verify_metadata_for_pages(
+                        filename=filename,
+                        pages=pages,
+                        evren_api_keys=pending.get("evren_api_keys", ""),
+                        gemini_api_key=pending.get("gemini_api_key", ""),
+                        base_meta=meta,
+                        title_hint=kitap_ar,
+                    )
+                    pending["meta_version"] = (
+                        int(pending.get("meta_version", 0) or 0) + 1
+                    )
+                st.session_state["pending_direct_archive"] = pending
+                st.rerun()
+        with btn_save:
+            if st.button(
+                "💾 Onayla ve Arşivle",
+                type="primary",
+                use_container_width=True,
+                key=f"direct_archive_save_{pending.get('sha256', '')}",
+            ):
+                with st.spinner("Eser tekil Markdown olarak arşive yazılıyor..."):
+                    arch_res = archiver.archive_volume(
+                        pages=pages,
+                        metadata=edited_meta,
+                        sha256=str(pending.get("sha256") or ""),
+                        source_filename=filename,
+                        conversion_method=str(pending.get("method") or "OCR"),
+                    )
+                st.session_state.pop("pending_direct_archive", None)
+                st.session_state["last_direct_archive_result"] = arch_res
+                st.success(
+                    f"✓ Arşivlendi: `{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}`"
+                )
+                md_name = arch_res.get("md_filename") or "Kitap.md"
+                st.download_button(
+                    f"⬇️ {md_name} İndir",
+                    data=arch_res["md_content"].encode("utf-8"),
+                    file_name=md_name,
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+        with btn_cancel:
+            if st.button(
+                "İptal",
+                use_container_width=True,
+                key=f"direct_archive_cancel_{pending.get('sha256', '')}",
+            ):
+                st.session_state.pop("pending_direct_archive", None)
+                st.rerun()
+
+
 def _activate_pending_mukabele_item(queue_index: int) -> None:
     queue: List[Dict[str, Any]] = st.session_state.get("mukabele_pending_queue", [])
     if not queue or queue_index < 0 or queue_index >= len(queue):
@@ -611,6 +903,9 @@ def _activate_pending_mukabele_item(queue_index: int) -> None:
     st.session_state["mukabele_pending_active_idx"] = queue_index
     st.session_state["active_conversion_job"] = selected["job"]
     st.session_state["extracted_metadata"] = {**selected["metadata"]}
+    st.session_state["mukabele_meta_version"] = (
+        int(st.session_state.get("mukabele_meta_version", 0) or 0) + 1
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -694,6 +989,25 @@ def _render_top_bar_with_quota(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@st.fragment(run_every=2)
+def _render_evren_credit_live(tracker: EvrenCreditTracker) -> None:
+    """EVREN kalan kredisi, okunan sayfa ve token sayacını 2 saniyede bir tazeler."""
+    credit_state = tracker.get_state()
+    st.progress(
+        min(1.0, max(0.0, float(credit_state["kalan_yuzde"]) / 100.0)),
+        text=(
+            f"Kalan: {credit_state['kalan_bakiye']:,.2f} / "
+            f"{credit_state['baslangic_bakiye']:,.2f} kredi "
+            f"(%{credit_state['kalan_yuzde']:.1f})"
+        ),
+    )
+    st.caption(
+        f"📖 Okunan sayfa: **{int(credit_state['okunan_sayfa']):,}** · "
+        f"🔤 Token: **{int(credit_state['toplam_token']):,}** · "
+        f"🧮 Harcanan: **{float(credit_state['harcanan_kredi']):,.2f}** kredi"
+    )
+
+
 def _render_sidebar() -> Dict[str, Any]:
     """Sol yan menü:
     - `ayarlar.json` ve `token.json` üzerinden tüm bilgileri F5/yeniden başlatmada otomatik hazır getirir.
@@ -702,6 +1016,7 @@ def _render_sidebar() -> Dict[str, Any]:
     - '🔄 Aylık Harcama Sayacını Sıfırla' butonunu ve hızlı istatistik kartlarını içerir.
     """
     persisted = _ensure_persistent_session_defaults()
+    evren_credit_tracker = EvrenCreditTracker()
 
     cs_disk_path = Path(
         os.getenv("GOOGLE_CLIENT_SECRET_FILE", DEFAULT_CLIENT_SECRET_FILE)
@@ -1114,6 +1429,81 @@ def _render_sidebar() -> Dict[str, Any]:
                     "✓ Girilen tüm ayarlar `ayarlar.json` içine otomatik kaydedilir."
                 )
 
+        # ── BASEER ULTRA GPU OCR BAĞLANTISI ──
+        with st.expander(
+            "🛰️ Baseer Ultra GPU OCR (Colab L4/A100)",
+            expanded=not bool(st.session_state.get("cfg_baseer_url")),
+        ):
+            baseer_url_value = st.text_input(
+                "Baseer GPU URL",
+                value=st.session_state.get("cfg_baseer_url", ""),
+                placeholder="https://xxxx-xx-xx-xx-xx.ngrok-free.app/v1",
+                help=(
+                    "Colab L4/A100 üzerinde çalışan Baseer Ultra OCR sunucusunun "
+                    "OpenAI uyumlu adresi. /v1 eksikse otomatik eklenir; ayarlar.json içine kaydedilir."
+                ),
+            ).strip()
+            if baseer_url_value != st.session_state.get("cfg_baseer_url", ""):
+                st.session_state["cfg_baseer_url"] = baseer_url_value
+                save_persistent_settings(
+                    {"baseer_gpu_url": baseer_url_value},
+                    settings_path=DEFAULT_SETTINGS_FILE,
+                )
+            if st.button(
+                "Bağlantıyı Test Et",
+                use_container_width=True,
+                key="baseer_connection_test_btn",
+            ):
+                with st.spinner("Baseer GPU uç noktası sınanıyor..."):
+                    st.session_state["baseer_test_result"] = test_baseer_connection(
+                        baseer_url_value
+                    )
+            baseer_test_result = st.session_state.get("baseer_test_result")
+            if baseer_test_result:
+                ok_b, msg_b = baseer_test_result
+                if ok_b:
+                    st.success(msg_b)
+                else:
+                    st.error(msg_b)
+
+        # ── EVREN KREDİ & OKUNAN SAYFA SAYACI ──
+        if "cfg_evren_start_credit" not in st.session_state:
+            st.session_state["cfg_evren_start_credit"] = float(
+                evren_credit_tracker.get_state().get("baslangic_kredi", 0.0)
+            )
+        with st.container(border=True):
+            st.markdown(
+                "<div style='font-size:0.86rem;font-weight:700;color:#1B365D;'>"
+                "💳 EVREN Kredi &amp; Okunan Sayfa Sayacı</div>",
+                unsafe_allow_html=True,
+            )
+            st.number_input(
+                "Başlangıç Kredisi / Bakiyesi",
+                min_value=0.0,
+                max_value=10_000_000.0,
+                step=100.0,
+                format="%.2f",
+                key="cfg_evren_start_credit",
+                help="EVREN panelindeki mevcut kredi bakiyenizi girin; kalan bakiye canlı hesaplanır.",
+            )
+            credit_state = evren_credit_tracker.get_state()
+            if abs(
+                float(st.session_state["cfg_evren_start_credit"])
+                - float(credit_state.get("baslangic_kredi", 0.0))
+            ) > 1e-6:
+                evren_credit_tracker.set_starting_credit(
+                    float(st.session_state["cfg_evren_start_credit"])
+                )
+            _render_evren_credit_live(evren_credit_tracker)
+            if st.button(
+                "🔄 EVREN Sayaçlarını Sıfırla",
+                use_container_width=True,
+                key="reset_evren_credit_btn",
+                help="Okunan sayfa ve token sayaçlarını sıfırlar; başlangıç bakiyesi korunur.",
+            ):
+                evren_credit_tracker.reset_usage(keep_starting_credit=True)
+                st.rerun()
+
         # İlk çalışmada yerel `.env` üzerinden gelen değerler varsa (ve bulut `st.secrets` modu değilse) `ayarlar.json` kaydet
         cloud_tok_obj, cloud_tok_src = resolve_cloud_oauth_token()
         if (
@@ -1167,6 +1557,8 @@ def _render_sidebar() -> Dict[str, Any]:
     return {
         "gemini_api_key": st.session_state.get("cfg_gemini_key", ""),
         "evren_api_keys": st.session_state.get("cfg_evren_keys", ""),
+        "baseer_gpu_url": st.session_state.get("cfg_baseer_url", ""),
+        "evren_credit_tracker": evren_credit_tracker,
         "storage": storage,
         "quota_guard": quota_guard,
         "quota_status": quota_status,
@@ -1190,6 +1582,11 @@ def _render_tab_batch_convert(
     gemini_api_key: str,
 ) -> None:
     """Sekme 1: Sürükle-bırak alanı, temiz kuyruk yönetimi ve canlı ilerleme tablosu."""
+    pending_direct = st.session_state.get("pending_direct_archive")
+    if isinstance(pending_direct, dict):
+        _render_direct_archive_preview(pending_direct, archiver)
+        return
+
     uploader_gen = int(st.session_state.get("uploader_reset_counter", 0))
 
     uploaded_list = st.file_uploader(
@@ -1320,16 +1717,23 @@ def _render_tab_batch_convert(
 
     batch_ocr_engine = "gemini"
     batch_evren_model = EVREN_DEFAULT_MODEL
+    batch_gemini_model = GEMINI_OCR_MODEL
+    batch_evren_workers = max(1, min(32, len(converter.evren_api_keys) * 2 or 1))
+    batch_baseer_workers = BASEER_DEFAULT_WORKERS
     if any(Path(u.name).suffix.lower() == ".pdf" for u in ordered_uploads):
         engine_labels = {
+            "baseer": "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
             "evren": "🚀 EVREN Hızlı Paralel OCR (Kartsız)",
             "dual": "⚖️ Çift Motorlu Mukabele (EVREN + Ücretsiz Gemini)",
-            "gemini": "☁️ Gemini 2.5 Flash Tier-1 (Ücretli)",
+            "gemini": "☁️ Gemini 2.5 Flash / Flash-Lite Tier-1",
         }
-        engine_order = (
-            ["evren", "dual", "gemini"] if converter.evren_api_keys else ["gemini", "evren", "dual"]
-        )
-        be_c1, be_c2 = st.columns([2.4, 1.2])
+        if converter.baseer_gpu_url:
+            engine_order = ["baseer", "evren", "dual", "gemini"]
+        elif converter.evren_api_keys:
+            engine_order = ["evren", "dual", "baseer", "gemini"]
+        else:
+            engine_order = ["gemini", "evren", "dual", "baseer"]
+        be_c1, be_c2, be_c3 = st.columns([2.4, 1.2, 1.2])
         with be_c1:
             batch_ocr_engine = st.selectbox(
                 "Taranmış PDF'ler için OCR motoru",
@@ -1344,6 +1748,38 @@ def _render_tab_batch_convert(
                     options=list(EVREN_OCR_MODELS),
                     index=0,
                     key="batch_evren_model_select",
+                )
+            elif batch_ocr_engine == "gemini":
+                batch_gemini_model = st.selectbox(
+                    "Gemini modeli",
+                    options=list(GEMINI_OCR_MODELS),
+                    index=0,
+                    format_func=lambda m: (
+                        "⚡ gemini-2.5-flash-lite (7/24 hızlı)"
+                        if m == GEMINI_FAST_OCR_MODEL
+                        else "☁️ gemini-2.5-flash (Tier-1)"
+                    ),
+                    key="batch_gemini_model_select",
+                )
+        with be_c3:
+            if batch_ocr_engine in ("evren", "dual"):
+                batch_evren_workers = int(
+                    st.select_slider(
+                        "EVREN Paralel Kanal",
+                        options=list(range(1, 33)),
+                        value=batch_evren_workers,
+                        key="batch_evren_workers_select",
+                        help="Varsayılan: EVREN anahtar sayısı × 2.",
+                    )
+                )
+            elif batch_ocr_engine == "baseer":
+                batch_baseer_workers = int(
+                    st.select_slider(
+                        "Baseer Paralel Kanal",
+                        options=list(range(1, 33)),
+                        value=BASEER_DEFAULT_WORKERS,
+                        key="batch_baseer_workers_select",
+                    )
                 )
 
     if len(ordered_uploads) == 1:
@@ -1453,6 +1889,12 @@ def _render_tab_batch_convert(
             row_callback=_on_rows,
             ocr_engine=batch_ocr_engine,
             evren_model=batch_evren_model,
+            evren_workers=batch_evren_workers,
+            gemini_model=batch_gemini_model,
+            gemini_workers=20,
+            baseer_url=converter.baseer_gpu_url,
+            baseer_model=BASEER_DEFAULT_MODEL,
+            baseer_workers=batch_baseer_workers,
         )
 
         local_prog.progress(
@@ -1549,22 +1991,32 @@ def _render_single_pdf_panel(
             unsafe_allow_html=True,
         )
 
-        pc1, pc2, pc3 = st.columns([2.2, 1.1, 1.1])
+        pc1, pc2, pc3 = st.columns([2.7, 1.0, 1.0])
         mode_opts = [
             "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
             "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (Ücretli · 20 Kanal)",
+            "⚡ Gemini 2.5 Flash-Lite (7/24 Hızlı · 20 Kanal)",
             "🚀 EVREN Hızlı Paralel OCR (dots-ocr / deepseek-v4.1-flash - Kartsız)",
-            "⚖️ Çift Motorlu Mukabele Modu (EVREN + Ücretsiz Gemini gemini-2.5-flash)",
+            "⚖️ Çift Motorlu Mukabele Modu (EVREN + Gemini)",
+            "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
         ]
         engine_map = {
             mode_opts[0]: "local",
             mode_opts[1]: "gemini",
-            mode_opts[2]: "evren",
-            mode_opts[3]: "dual",
+            mode_opts[2]: "gemini",
+            mode_opts[3]: "evren",
+            mode_opts[4]: "dual",
+            mode_opts[5]: "baseer",
         }
+        gemini_model = GEMINI_OCR_MODEL
         default_engine_idx = 0
         if analysis["is_scanned"]:
-            default_engine_idx = 2 if converter.evren_api_keys else 1
+            if converter.baseer_gpu_url:
+                default_engine_idx = 5
+            elif converter.evren_api_keys:
+                default_engine_idx = 3
+            else:
+                default_engine_idx = 1
         with pc1:
             chosen_engine = st.selectbox(
                 "Dönüştürme Motoru",
@@ -1572,6 +2024,11 @@ def _render_single_pdf_panel(
                 index=default_engine_idx,
                 key=f"pdf_engine_select_{dup_check['sha256'][:10]}",
             )
+        gemini_model = (
+            GEMINI_FAST_OCR_MODEL
+            if chosen_engine == mode_opts[2]
+            else GEMINI_OCR_MODEL
+        )
         with pc2:
             start_page = int(
                 st.number_input(
@@ -1593,13 +2050,13 @@ def _render_single_pdf_panel(
         sel_pages = end_page - start_page + 1
 
         evren_model = EVREN_DEFAULT_MODEL
-        evren_workers = EVREN_DEFAULT_WORKERS
         evren_key_count = len(converter.evren_api_keys)
+        evren_workers = max(1, min(32, evren_key_count * 2 or 1))
+        baseer_workers = BASEER_DEFAULT_WORKERS
+        baseer_model = BASEER_DEFAULT_MODEL
         if engine_key in ("evren", "dual"):
-            evren_worker_options = list(range(2, 11))
-            evren_default_workers = min(
-                evren_worker_options[-1], max(2, evren_key_count * 2)
-            )
+            evren_worker_options = list(range(1, 33))
+            evren_default_workers = max(1, min(32, evren_key_count * 2 or 1))
             em1, em2, em3 = st.columns([1.5, 1.1, 1.6])
             with em1:
                 evren_model = st.selectbox(
@@ -1616,7 +2073,7 @@ def _render_single_pdf_panel(
                         options=evren_worker_options,
                         value=evren_default_workers,
                         key=f"evren_workers_{dup_check['sha256'][:10]}_{evren_key_count}",
-                        help="Varsayılan: EVREN anahtar sayısı × 2 (en az 2 kanal).",
+                        help="Varsayılan: EVREN anahtar sayısı × 2.",
                     )
                 )
             with em3:
@@ -1625,6 +2082,34 @@ def _render_single_pdf_panel(
                     + (" (yedek)" if engine_key == "evren" else " (2. motor)")
                     + " · metin düzeltilmeden okunur, okunamayan yere `[?]` konur."
                 )
+        elif engine_key == "baseer":
+            bs1, bs2 = st.columns([1.6, 2.4])
+            with bs1:
+                baseer_workers = int(
+                    st.select_slider(
+                        "Baseer Paralel Kanal",
+                        options=list(range(1, 33)),
+                        value=BASEER_DEFAULT_WORKERS,
+                        key=f"baseer_workers_{dup_check['sha256'][:10]}",
+                        help="Colab L4/A100 için 1-32 arası kanal; varsayılan 20.",
+                    )
+                )
+            with bs2:
+                if converter.baseer_gpu_url:
+                    st.caption(
+                        f"🛰️ Baseer GPU: `{converter.baseer_gpu_url}` · model: `{baseer_model}` "
+                        "· harici OpenAI uyumlu uç, 32 kanala kadar paralel."
+                    )
+                else:
+                    st.warning(
+                        "Baseer GPU URL tanımlı değil. Sol menüdeki **Baseer GPU URL** "
+                        "kutusuna Colab L4/A100 adresini girin."
+                    )
+        elif engine_key == "gemini":
+            st.caption(
+                f"☁️ Seçili Gemini modeli: `{gemini_model}`"
+                + (" — 7/24 hızlı, düşük gecikmeli OCR." if gemini_model == GEMINI_FAST_OCR_MODEL else "")
+            )
 
         use_ckpt = True
         if use_ocr:
@@ -1664,12 +2149,36 @@ def _render_single_pdf_panel(
                 use_container_width=True,
             )
 
+        def _queue_direct_archive(converted: Dict[str, Any]) -> None:
+            """Doğrudan arşiv öncesinde AI künye doğrulamasını çalıştırıp önizlemeye aktarır."""
+            with st.spinner(
+                "🤖 EVREN deepseek-v4.1-flash ile müellif ve Hicrî vefat yılı doğrulanıyor "
+                "(yedek: Gemini 2.5 Flash)..."
+            ):
+                verified_meta = _verify_metadata_for_pages(
+                    filename=filename,
+                    pages=converted["pages"],
+                    evren_api_keys=converter.evren_api_keys,
+                    gemini_api_key=converter.gemini_api_key,
+                )
+            st.session_state["pending_direct_archive"] = {
+                "filename": filename,
+                "pages": converted["pages"],
+                "method": converted["method"],
+                "sha256": dup_check["sha256"],
+                "metadata": verified_meta,
+                "meta_version": 0,
+                "evren_api_keys": converter.evren_api_keys,
+                "gemini_api_key": converter.gemini_api_key,
+            }
+            st.rerun()
+
         if run_mukabele or run_direct:
             if not use_ocr:
+                result = converter.convert_digital_pdf_local(
+                    pdf_bytes=file_bytes, start_page=start_page, end_page=end_page
+                )
                 if run_mukabele:
-                    result = converter.convert_digital_pdf_local(
-                        pdf_bytes=file_bytes, start_page=start_page, end_page=end_page
-                    )
                     _store_conversion_job(
                         filename=filename,
                         file_ext=".pdf",
@@ -1682,22 +2191,7 @@ def _render_single_pdf_panel(
                         icon="✅",
                     )
                 else:
-                    result = converter.convert_digital_pdf_local(
-                        pdf_bytes=file_bytes, start_page=start_page, end_page=end_page
-                    )
-                    book_meta = extract_metadata_from_content_regex(
-                        filename=filename, pages=result["pages"]
-                    )
-                    arch_res = archiver.archive_volume(
-                        pages=result["pages"],
-                        metadata=book_meta,
-                        sha256=dup_check["sha256"],
-                        source_filename=filename,
-                        conversion_method=result["method"],
-                    )
-                    st.success(
-                        f"✓ Arşivlendi: `{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}`"
-                    )
+                    _queue_direct_archive(result)
             else:
                 if engine_key == "gemini":
                     if not quota_guard.is_quota_available():
@@ -1714,6 +2208,13 @@ def _render_single_pdf_panel(
                             "EVREN OCR için 'API & Bütçe' sekmesine en az bir EVREN (veya yedek Gemini) anahtarı girin."
                         )
                         return
+                elif engine_key == "baseer":
+                    if not converter.baseer_gpu_url:
+                        st.error(
+                            "Baseer GPU OCR için sol menüdeki 'Baseer GPU URL' kutusuna "
+                            "Colab L4/A100 OpenAI uyumlu adresini girin."
+                        )
+                        return
                 else:
                     if not converter.evren_api_keys or not converter.gemini_api_keys:
                         st.error(
@@ -1722,9 +2223,12 @@ def _render_single_pdf_panel(
                         return
 
                 engine_title = {
-                    "gemini": "⚡ Tier-1 Paralel OCR (20 Kanal · 32'li Grup)",
+                    "gemini": (
+                        f"⚡ {gemini_model} Paralel OCR (20 Kanal · 32'li Grup)"
+                    ),
                     "evren": f"🚀 EVREN {evren_model} ({evren_workers} Kanal)",
                     "dual": f"⚖️ Çift Motor (EVREN {evren_model} + Gemini ücretsiz)",
+                    "baseer": f"🚀 Baseer Ultra GPU OCR ({baseer_workers} Kanal)",
                 }[engine_key]
                 ocr_prog = st.progress(
                     0.0,
@@ -1816,6 +2320,18 @@ def _render_single_pdf_panel(
                             use_checkpoint=use_ckpt,
                             progress_callback=_on_ocr_page,
                         )
+                    elif engine_key == "baseer":
+                        result = converter.convert_scanned_pdf_with_baseer(
+                            pdf_bytes=file_bytes,
+                            start_page=start_page,
+                            end_page=end_page,
+                            filename=filename,
+                            base_url=converter.baseer_gpu_url,
+                            model=baseer_model,
+                            max_workers=baseer_workers,
+                            use_checkpoint=use_ckpt,
+                            progress_callback=_on_ocr_page,
+                        )
                     else:
                         result = converter.convert_scanned_pdf_with_gemini(
                             pdf_bytes=file_bytes,
@@ -1824,6 +2340,7 @@ def _render_single_pdf_panel(
                             filename=filename,
                             max_workers=20,
                             chunk_size=32,
+                            model=gemini_model,
                             use_checkpoint=use_ckpt,
                             progress_callback=_on_ocr_page,
                         )
@@ -1871,23 +2388,14 @@ def _render_single_pdf_panel(
                         ),
                     )
                 else:
-                    book_meta = extract_metadata_from_content_regex(
-                        filename=filename, pages=result["pages"]
-                    )
-                    arch_res = archiver.archive_volume(
-                        pages=result["pages"],
-                        metadata=book_meta,
-                        sha256=dup_check["sha256"],
-                        source_filename=filename,
-                        conversion_method=result["method"],
-                    )
                     ocr_prog.progress(
                         1.0,
                         text=(
-                            f"✅ {len(result['pages'])} sayfa sıralı birleştirildi ve arşivlendi: "
-                            f"{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}"
+                            f"✅ {len(result['pages'])} sayfa okundu; AI künye ve vefat yılı "
+                            "doğrulamasına geçiliyor..."
                         ),
                     )
+                    _queue_direct_archive(result)
 
 
 def _render_batch_results_table(batch_res: Dict[str, Any]) -> None:
@@ -2233,6 +2741,7 @@ def _render_tab_library_catalog(
 
 def _render_tab_mukabele(
     archiver: CenturyArchiver,
+    converter: SmartConverter,
 ) -> None:
     """Sekme 3: Yan yana Mukabele editörü ve doğrudan Hicrî asır klasörüne tekil `.md` kayıt formu."""
     pending_queue: List[Dict[str, Any]] = st.session_state.get(
@@ -2289,6 +2798,17 @@ def _render_tab_mukabele(
         )
 
     meta = st.session_state["extracted_metadata"]
+    meta_version = int(st.session_state.get("mukabele_meta_version", 0) or 0)
+    if meta.get("_ai_verified"):
+        st.success(
+            f"🤖 AI künye doğrulaması tamamlandı ({meta.get('_ai_source') or 'AI'}). "
+            f"Arşiv asır klasörü: `{meta.get('_ai_asir_klasoru') or '-'}`"
+        )
+    elif meta.get("_ai_error"):
+        st.warning(
+            "AI künye doğrulaması yapılamadı; yerel künye kullanılıyor. "
+            f"{(meta.get('_ai_error') or '')[:300]}"
+        )
     approved = render_mukabele_screen(job, detected_meta=meta)
     if not approved:
         return
@@ -2310,6 +2830,7 @@ def _render_tab_mukabele(
                         volume_override=job.get("volume_override"),
                     )
                 )
+                st.session_state["mukabele_meta_version"] = meta_version + 1
                 st.rerun()
         with hdr_r2:
             if st.button("✨ Gemini ile Tahmin Et", use_container_width=True):
@@ -2327,6 +2848,7 @@ def _render_tab_mukabele(
                         use_gemini=True,
                     )
                 )
+                st.session_state["mukabele_meta_version"] = meta_version + 1
                 st.rerun()
 
         col1, col2 = st.columns(2)
@@ -2334,24 +2856,31 @@ def _render_tab_mukabele(
             kitap_adi_arapca = st.text_input(
                 "Eser Adı (Arapça / Urduca)",
                 value=str(meta.get("kitap_adi_arapca", "")),
+                key=f"mukabele_meta_ar_{meta_version}",
             )
             kitap_adi_turkce = st.text_input(
                 "Eser Adı (Türkçe / Transliterasyon)",
                 value=str(meta.get("kitap_adi_turkce") or meta.get("kitap_adi", "")),
+                key=f"mukabele_meta_tr_{meta_version}",
             )
             muellif = st.text_input(
                 "Müellif",
                 value=str(meta.get("muellif", "")),
+                key=f"mukabele_meta_author_{meta_version}",
             )
         with col2:
             vh_col, vm_col = st.columns(2)
             with vh_col:
                 vefat_hicri = st.text_input(
-                    "Vefat (Hicrî)", value=str(meta.get("vefat_hicri", "Belirsiz"))
+                    "Vefat (Hicrî)",
+                    value=str(meta.get("vefat_hicri", "Belirsiz")),
+                    key=f"mukabele_meta_vh_{meta_version}",
                 )
             with vm_col:
                 vefat_miladi = st.text_input(
-                    "Vefat (Miladî)", value=str(meta.get("vefat_miladi", "Belirsiz"))
+                    "Vefat (Miladî)",
+                    value=str(meta.get("vefat_miladi", "Belirsiz")),
+                    key=f"mukabele_meta_vm_{meta_version}",
                 )
 
             ha_col, my_col, cno_col = st.columns(3)
@@ -2362,6 +2891,7 @@ def _render_tab_mukabele(
                         min_value=0,
                         max_value=20,
                         value=max(0, min(20, int(meta.get("hicri_asir", 0) or 0))),
+                        key=f"mukabele_meta_ha_{meta_version}",
                     )
                 )
             with my_col:
@@ -2371,6 +2901,7 @@ def _render_tab_mukabele(
                         min_value=0,
                         max_value=25,
                         value=max(0, min(25, int(meta.get("miladi_yy", 0) or 0))),
+                        key=f"mukabele_meta_my_{meta_version}",
                     )
                 )
             with cno_col:
@@ -2382,6 +2913,37 @@ def _render_tab_mukabele(
                         value=max(1, int(meta.get("cilt_no", 1) or 1)),
                     )
                 )
+
+        ai_btn_col, ai_hint_col = st.columns([2.1, 3.1])
+        with ai_btn_col:
+            if st.button(
+                "🤖 Yapay Zeka ile Künye & Vefat Tarihini Doğrula",
+                use_container_width=True,
+                key="mukabele_ai_verify_btn",
+            ):
+                with st.spinner(
+                    "EVREN deepseek-v4.1-flash ile müellif ve Hicrî vefat yılı "
+                    "doğrulanıyor (yedek: Gemini 2.5 Flash)..."
+                ):
+                    st.session_state["extracted_metadata"] = (
+                        _verify_metadata_for_pages(
+                            filename=job["filename"],
+                            pages=job["pages"],
+                            evren_api_keys=converter.evren_api_keys,
+                            gemini_api_key=converter.gemini_api_key,
+                            base_meta=meta,
+                            title_hint=kitap_adi_arapca,
+                        )
+                    )
+                st.session_state["mukabele_meta_version"] = meta_version + 1
+                st.rerun()
+        with ai_hint_col:
+            st.caption(
+                "Önce **EVREN deepseek-v4.1-flash** (`reasoning_effort=none`, "
+                "`temperature=0.0`) denenir; başarısız olursa `GEMINI_API_KEY` / "
+                "`gemini-2.5-flash` yedeğine geçilir. Doğrulanan alanları kaydetmeden "
+                "önce aşağıda düzenleyebilirsiniz."
+            )
 
         cilt_ar = (
             str(meta.get("cilt_adi_arapca", "")).strip()
@@ -2414,13 +2976,29 @@ def _render_tab_mukabele(
             use_container_width=True,
             key="final_archive_save_btn",
         ):
-            archive_res = archiver.archive_volume(
-                pages=job["pages"],
-                metadata=edited_meta,
-                sha256=job["sha256"],
-                source_filename=job["filename"],
-                conversion_method=job["method"],
+            with st.spinner(
+                "🤖 Kayıt öncesi son künye doğrulaması: EVREN deepseek-v4.1-flash "
+                "(yedek: Gemini 2.5 Flash)..."
+            ):
+                verified_meta = _verify_metadata_for_pages(
+                    filename=job["filename"],
+                    pages=job["pages"],
+                    evren_api_keys=converter.evren_api_keys,
+                    gemini_api_key=converter.gemini_api_key,
+                    base_meta=meta,
+                    title_hint=kitap_adi_arapca,
+                )
+            final_meta = _merge_ai_into_edited_metadata(
+                edited_meta, verified_meta, meta
             )
+            with st.spinner("Eser tekil Markdown olarak arşive yazılıyor..."):
+                archive_res = archiver.archive_volume(
+                    pages=job["pages"],
+                    metadata=final_meta,
+                    sha256=job["sha256"],
+                    source_filename=job["filename"],
+                    conversion_method=job["method"],
+                )
             st.session_state["last_archive_result"] = archive_res
             if pending_queue:
                 remaining_q = [
@@ -2561,6 +3139,8 @@ def main() -> None:
         quota_guard=quota_guard,
         gemini_api_key=gemini_api_key,
         evren_api_keys=evren_api_keys,
+        baseer_gpu_url=cfg.get("baseer_gpu_url", ""),
+        evren_credit_tracker=cfg.get("evren_credit_tracker"),
     )
     archiver = CenturyArchiver(
         storage=storage, quota_guard=quota_guard, gemini_api_key=gemini_api_key
@@ -2602,6 +3182,7 @@ def main() -> None:
     with tab3:
         _render_tab_mukabele(
             archiver=archiver,
+            converter=converter,
         )
 
 
