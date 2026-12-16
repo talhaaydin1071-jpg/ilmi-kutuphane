@@ -4066,10 +4066,10 @@ class SmartConverter:
                             "rate_limit_count": rate_waits,
                         }
                         try:
-                            progress_callback(done_count, total_target, pno, info)
+                            progress_callback(done_count, len(pages_to_run), pno, info)
                         except TypeError:
                             try:
-                                progress_callback(done_count, total_target, info)
+                                progress_callback(done_count, len(pages_to_run), info)
                             except Exception:
                                 pass
 
