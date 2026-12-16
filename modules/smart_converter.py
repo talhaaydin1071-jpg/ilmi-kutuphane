@@ -3989,7 +3989,7 @@ class SmartConverter:
                             types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
                             prompt_text,
                         ],
-                        config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_budget': 0}),
+                        config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_level': 'MINIMAL'}),
                     )
                     txt = (resp.text or "").strip()
                     um = getattr(resp, "usage_metadata", None)
