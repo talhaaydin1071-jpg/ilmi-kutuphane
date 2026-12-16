@@ -3972,7 +3972,7 @@ class SmartConverter:
                     project=project_id,
                     location=gcp_location,
                     credentials=creds,
-                    http_options={"timeout": 45000},
+                    http_options={"timeout": 60000},
                 )
                 tls.client = c
             return c
@@ -3989,7 +3989,7 @@ class SmartConverter:
                             types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
                             prompt_text,
                         ],
-                        config=types.GenerateContentConfig(temperature=0.1),
+                        config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_budget': 0}),
                     )
                     txt = (resp.text or "").strip()
                     um = getattr(resp, "usage_metadata", None)
