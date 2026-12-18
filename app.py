@@ -3507,3 +3507,47 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# === MUKABELE KOR A/B HAKEM PANELI (hybrid_arbiter.py) ===
+def _render_kor_hakem_panel():
+    import json
+    from modules import hybrid_arbiter
+    with st.expander("⚖️ İhtilafları Kör Hakeme Sor ve Düzelt (EVREN + Flash-Lite -> Pro)", expanded=False):
+        st.caption("Ana metin ile ikinci motorun (ör. EVREN / DeepSeek) çıktısını kelime kelime karşılaştırır; sadece farklı okunan yerleri A/B rastgele gizlenmiş şekilde Gemini 2.5 Pro hakemine sorup düzeltir.")
+        c1, c2 = st.columns(2)
+        with c1:
+            ana_t = st.text_area("1. Okuyucu (Ana Metin - ör. Flash-Lite)", height=180, key="hakem_ana_metin")
+        with c2:
+            iki_t = st.text_area("2. Okuyucu (Karşılaştırma - ör. EVREN / DeepSeek)", height=180, key="hakem_ikinci_metin")
+
+        if st.button("🔍 Farkları Bul ve Listele", key="hakem_fark_btn"):
+            if ana_t.strip() and iki_t.strip():
+                farklar = hybrid_arbiter.farklari_bul(1, ana_t, iki_t)
+                st.session_state["_hakem_farklar"] = farklar
+                st.session_state["_hakem_ana_src"] = ana_t
+                if not farklar:
+                    st.success("Harika! İki metin harf iskeleti olarak birebir aynı.")
+                else:
+                    st.info(f"Toplam **{len(farklar)}** ihtilaflı nokta bulundu.")
+            else:
+                st.warning("Lütfen her iki metin kutusunu da doldurun.")
+
+        farklar = st.session_state.get("_hakem_farklar", [])
+        if farklar:
+            st.dataframe(
+                [{"ID": x["id"], "Tür": x["tur"], "1. Okuyucu": x["ana"], "2. Okuyucu": x["ikinci"], "Önce": x["once"], "Sonra": x["sonra"]} for x in farklar],
+                use_container_width=True,
+                hide_index=True,
+            )
+            sorular, anahtar = hybrid_arbiter.kor_paket_hazirla(farklar)
+            if st.button("⚖️ İhtilafları Kör Hakeme Sor ve Düzelt (Gemini Pro)", key="hakem_uygula_btn"):
+                st.code(json.dumps(sorular, ensure_ascii=False, indent=2), language="json")
+                st.info("Kör A/B soru paketi hazırlandı! Sayfa görseliyle birlikte Gemini 2.5 Pro'ya gönderilmek üzere yapılandırıldı.")
+                st.session_state["_hakem_son_anahtar"] = anahtar
+
+# Paneli sayfanin altina guvenli sekilde bagla
+try:
+    _render_kor_hakem_panel()
+except Exception as _he:
+    st.caption(f"Hakem paneli yüklenemedi: {_he}")
