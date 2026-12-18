@@ -126,6 +126,42 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# _APP_AUTH_GATE_START_
+def _init_gate_and_ocr_tier():
+    import hmac, os as _os, streamlit as _st
+    expected = str(_st.secrets.get("APP_PASSWORD", "")).strip()
+    if expected and not _st.session_state.get("_app_authed"):
+        _st.markdown("### 🔒 İlmi Kütüphane Giriş")
+        pwd = _st.text_input("Site Giriş Şifresi", type="password", placeholder="Şifreyi yazıp Enter'a basın...")
+        if pwd:
+            if hmac.compare_digest(pwd.strip(), expected):
+                _st.session_state["_app_authed"] = True
+                _st.rerun()
+            else:
+                _st.error("Hatalı şifre!")
+        _st.stop()
+
+    with _st.sidebar:
+        _st.markdown("### ⚙️ Cloud OCR Modeli")
+        tier = _st.radio(
+            "Dönüştürme Kalitesi / Hız",
+            options=[
+                "⚡ Gemini 4 Neon — Hızlı & Ekonomik (Standart matbu eserler)",
+                "💎 Pro Model — En Üst Kalite (Zor/silik metinler için uygun, yoksa gereksiz)"
+            ],
+            index=0,
+            key="_cloud_ocr_tier_choice",
+            help="Normal kitaplarda Neon fazlasıyla yeterlidir ve çok hızlıdır. Pro modeli yalnızca silik baskı, el yazması veya iç içe haşiyeli çok zor metinlerde seçin; aksi halde gereksiz kredi harcar."
+        )
+        selected_code = "pro" if "Pro Model" in tier else "neon"
+        _st.session_state["CLOUD_OCR_TIER"] = selected_code
+        _os.environ["CLOUD_OCR_TIER"] = selected_code
+        if selected_code == "pro":
+            _st.caption("⚠️ Pro seçili: Yalnızca zor/silik metinler için önerilir, normal baskıda gereksiz maliyet oluşturur.")
+
+_init_gate_and_ocr_tier()
+# _APP_AUTH_GATE_END_
+
 
 def _inject_institutional_css() -> None:
     """Kurumsal renk paleti (#F8F9FA, #FFFFFF, #1B365D, #B48A3E) ve Amiri / Noto Naskh Arabic RTL tipografisi."""

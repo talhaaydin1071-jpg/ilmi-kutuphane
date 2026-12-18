@@ -3972,7 +3972,7 @@ class SmartConverter:
                     project=project_id,
                     location=gcp_location,
                     credentials=creds,
-                    http_options={"timeout": 60000},
+                    http_options={"timeout": 90000},
                 )
                 tls.client = c
             return c
@@ -3983,14 +3983,26 @@ class SmartConverter:
             for attempt in range(4):
                 try:
                     client = _get_vertex_client()
-                    resp = client.models.generate_content(
-                        model=model,
-                        contents=[
-                            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                            prompt_text,
-                        ],
-                        config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_level': 'MINIMAL'}),
-                    )
+                    import os as _os
+                    _tier = _os.environ.get('CLOUD_OCR_TIER', 'neon')
+                    _candidates = ['gemini-4-carbon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro', 'gemini-4-neon'] if _tier == 'pro' else ['gemini-4-neon']
+                    resp = None
+                    for _m_idx, _cand_model in enumerate(_candidates):
+                        try:
+                            resp = client.models.generate_content(
+                                model=_cand_model,
+                                contents=[
+                                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                                    prompt_text,
+                                ],
+                                config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_level': 'LOW'}),
+                            )
+                            break
+                        except Exception as _me:
+                            if _m_idx < len(_candidates) - 1 and any(k in str(_me) for k in ('404', 'NOT_FOUND', 'THINKING_LEVEL', '400')):
+                                continue
+                            raise
+
                     txt = (resp.text or "").strip()
                     um = getattr(resp, "usage_metadata", None)
                     in_tok = int(getattr(um, "prompt_token_count", 0) or 1200)
