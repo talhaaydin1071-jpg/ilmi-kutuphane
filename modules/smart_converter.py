@@ -15,7 +15,7 @@ Desteklenen 0 Kotalı Yerel Formatlar:
 
 Kotaya Bağlı Bulut OCR:
 - Taranmış / Bozuk Kodlamalı PDF: `PyMuPDF` (fitz) ile 200 DPI PNG oluşturup
-  `google-genai` SDK (`gemini-4-neon`) ile sayfa sayfa muhakkik OCR yapar.
+  `google-genai` SDK (`gemini-2.5-flash-lite`) ile sayfa sayfa muhakkik OCR yapar.
 """
 
 from __future__ import annotations
@@ -79,12 +79,12 @@ MUKABELE_SYSTEM_PROMPT = (
     "Kesinlikle kelime uydurma veya tahmin yürütme; emin olamadığın silik kelimelerin yanına `[?]` işareti koy ki mukabelede görünsün."
 )
 
-GEMINI_OCR_MODEL = "gemini-4-neon"
-GEMINI_FAST_OCR_MODEL = "gemini-4-neon"
+GEMINI_OCR_MODEL = "gemini-2.5-flash-lite"
+GEMINI_FAST_OCR_MODEL = "gemini-2.5-flash-lite"
 GEMINI_OCR_MODELS = (GEMINI_OCR_MODEL, GEMINI_FAST_OCR_MODEL)
 
 # Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)
-CLOUD_TURBO_OCR_MODEL = "gemini-4-neon"
+CLOUD_TURBO_OCR_MODEL = "gemini-2.5-flash-lite"
 CLOUD_TURBO_DESCRIPTION = "⚡ Google Cloud Kredili Turbo OCR (Gemini 2.5 Flash-Lite - 20 Paralel Kanal)"
 OCR_RENDER_DPI = 150
 OCR_JPEG_QUALITY = 80
@@ -2434,8 +2434,8 @@ class SmartConverter:
              `genai.Client(api_key=..., http_options={'timeout': 45000})` nesnesini kullanır
              (HTTP/2 `SyncHttpx2Client` paylaşımlı soket kilitlenmesini %100 ortadan kaldırır).
         3. CANLI HATA TEŞHİSİ (HATA YUTMA YOK):
-           - Model adı daima `gemini-4-neon` olarak kullanılır; `thinking_config` parametresi
-             API tarafından reddedilirse yine `gemini-4-neon` üzerinde yalın `GenerateContentConfig`
+           - Model adı daima `gemini-2.5-flash-lite` olarak kullanılır; `thinking_config` parametresi
+             API tarafından reddedilirse yine `gemini-2.5-flash-lite` üzerinde yalın `GenerateContentConfig`
              ile otomatik devam eder.
            - İlk sayfada API anahtarı, yetki, kota veya parametre hatası çıkarsa asla yutulmaz;
              tam hata metni anında fırlatılarak kullanıcıya uyarı kutusunda gösterilir.
@@ -2576,7 +2576,7 @@ class SmartConverter:
             )
 
         def _ocr_single_page(page_num: int, jpeg_bytes: bytes) -> Dict[str, Any]:
-            """Saf `(page_num, jpeg_bytes)` alır, `gemini-4-neon` ile çevirir; hatayı asla gizlemez."""
+            """Saf `(page_num, jpeg_bytes)` alır, `gemini-2.5-flash-lite` ile çevirir; hatayı asla gizlemez."""
             client = _get_thread_client()
             user_prompt = (
                 f"Bu görüntü eserin {page_num}. sayfasıdır (tek bağımsız sayfa). "
@@ -2606,7 +2606,7 @@ class SmartConverter:
                 except Exception as exc:
                     err_str = str(exc)
                     err_low = err_str.lower()
-                    # thinking_config parametresi hata verirse yine gemini-4-neon ile yalın config'e düş
+                    # thinking_config parametresi hata verirse yine gemini-2.5-flash-lite ile yalın config'e düş
                     if not use_plain_cfg_flag[0] and (
                         "thinking" in err_low
                         or "invalid_argument" in err_low
@@ -3110,7 +3110,7 @@ class SmartConverter:
         gemini_pool: ApiKeyPool,
         model: str = GEMINI_OCR_MODEL,
     ) -> Dict[str, Any]:
-        """Sayfayı ücretsiz Gemini anahtar havuzuyla (`gemini-4-neon` veya Flash-Lite) okur;
+        """Sayfayı ücretsiz Gemini anahtar havuzuyla (`gemini-2.5-flash-lite` veya Flash-Lite) okur;
         dakikalık limitte anahtarı beklemeye alır, kredi/günlük kota bitince sıradaki anahtara geçer.
         """
         from google.genai import types
@@ -3819,7 +3819,7 @@ class SmartConverter:
         use_checkpoint: bool = True,
         progress_callback: Optional[Callable[[int, int, int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """⚖️ Çift Motorlu Mukabele: EVREN ve ücretsiz Gemini (`gemini-4-neon`) aynı sayfaları paralel okur.
+        """⚖️ Çift Motorlu Mukabele: EVREN ve ücretsiz Gemini (`gemini-2.5-flash-lite`) aynı sayfaları paralel okur.
 
         Her motorun çıktısı ayrı önbellekte (`_evren` / `_gemini`) tutulur ve var olan sayfalar atlanır.
         Sonuçta her sayfa için Arapça fark raporu çıkarılır; gerçek kelime ayrılıkları
@@ -3941,7 +3941,7 @@ class SmartConverter:
         max_workers: int = 20,
         chunk_size: int = 32,
         use_checkpoint: bool = True,
-        model: str = "gemini-4-neon",
+        model: str = "gemini-2.5-flash-lite",
         progress_callback=None,
         **kwargs,
     ):
