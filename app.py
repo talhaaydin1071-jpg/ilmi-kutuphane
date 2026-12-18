@@ -159,6 +159,63 @@ def _init_gate_and_ocr_tier():
         if selected_code == "pro":
             _st.caption("⚠️ Pro seçili: Yalnızca zor/silik metinler için önerilir, normal baskıda gereksiz maliyet oluşturur.")
 
+
+    # _WALLET_AND_LOCAL_DL_SIDEBAR_
+    try:
+        from modules import cloud_wallet as _cw
+        _rem, _spent, _pgs = _cw.get_remaining()
+        _fl = _cw.get_safety_floor()
+        _st.sidebar.markdown("---")
+        _st.sidebar.markdown("### 💳 Google Cloud Bakiye")
+        _st.sidebar.metric("Tahmini Kalan Kredi", f"${_rem:.2f}", delta=f"Fren Sınırı: ${_fl:.2f} | Harcanan: ${_spent:.3f}", delta_color="off")
+        if _rem <= _fl:
+            _st.sidebar.error(f"🛑 Güvenlik şalteri aktif (${_fl:.2f} altı). Cloud OCR kilitlendi.")
+        with _st.sidebar.expander("Bakiyeyi Gerçek Tutarla Eşitle"):
+            _nb = _st.number_input("Güncel Bakiye ($)", min_value=0.0, max_value=1000.0, value=float(round(_rem, 2)), step=0.10, format="%.2f")
+            if _st.button("Bakiyeyi Güncelle", use_container_width=True):
+                _cw.set_exact_remaining(_nb)
+                _st.rerun()
+    except Exception:
+        pass
+
+    try:
+        import io as _io, zipfile as _zf
+        from pathlib import Path as _P
+        _bag = dict(_st.session_state.get("_local_md_downloads", {}))
+        from modules import ocr_checkpoint as _ck
+        _cdir = _P("data/ocr_checkpoints")
+        if _cdir.exists():
+            for _cf in sorted(_cdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:3]:
+                _cmd = _ck.build_partial_markdown(_cf.stem)
+                if _cmd:
+                    _bag[f"kurtarilan_yedek_{_cf.stem[:6]}.md"] = _cmd
+        if _bag:
+            _st.sidebar.markdown("---")
+            _st.sidebar.markdown("### 💾 Bilgisayara Kaydet")
+            _fns = list(_bag.keys())
+            _sfn = _st.sidebar.selectbox("İndirilecek Markdown", options=_fns, index=len(_fns)-1, key="_dl_md_pick")
+            _st.sidebar.download_button(
+                label=f"📥 İndir: {_sfn}",
+                data=_bag[_sfn].encode("utf-8-sig"),
+                file_name=_sfn,
+                mime="text/markdown",
+                use_container_width=True
+            )
+            if len(_fns) > 1:
+                _zb = _io.BytesIO()
+                with _zf.ZipFile(_zb, "w", _zf.ZIP_DEFLATED) as _z:
+                    for _k, _v in _bag.items():
+                        _z.writestr(_k, _v.encode("utf-8-sig"))
+                _st.sidebar.download_button(
+                    label=f"📦 Tümünü ZIP İndir ({len(_fns)} Dosya)",
+                    data=_zb.getvalue(),
+                    file_name="donusen_eserler.zip",
+                    mime="application/zip",
+                    use_container_width=True
+                )
+    except Exception:
+        pass
+
 _init_gate_and_ocr_tier()
 # _APP_AUTH_GATE_END_
 

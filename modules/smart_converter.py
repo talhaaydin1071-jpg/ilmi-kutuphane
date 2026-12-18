@@ -56,6 +56,20 @@ except ImportError:
 
 from modules.quota_guard import QuotaGuard, calculate_gemini_cost_usd
 
+# _AUTO_CAPTURE_MD_FOR_DOWNLOAD_
+def _stash_md_for_local_download(md_text, source_name="eser"):
+    try:
+        import os as _os, streamlit as _st
+        if not md_text or not str(md_text).strip():
+            return
+        base = _os.path.splitext(_os.path.basename(str(source_name or "eser")))[0].strip() or "eser"
+        fname = base if base.lower().endswith(".md") else f"{base}.md"
+        bag = _st.session_state.setdefault("_local_md_downloads", {})
+        bag[fname] = str(md_text)
+    except Exception:
+        pass
+
+
 # Katı Muhakkik OCR Sistem Talimatı (Arapça + Urduca Nestalik + Osmanlıca — 250 DPI, temperature=0.0)
 MUKABELE_SYSTEM_PROMPT = (
     "Sen klasik Arapça, Urduca ve Osmanlıca matbu eserler üzerinde uzman bir muhakkiksin. "
@@ -2997,6 +3011,10 @@ class SmartConverter:
             )
         usage = data.get("usage")
         usage_dict = usage if isinstance(usage, dict) else {}
+        try:
+            _stash_md_for_local_download(_strip_code_fences, locals().get("pdf_path") or locals().get("filename") or "donusen_eser")
+        except Exception:
+            pass
         return {
             "markdown": _strip_code_fences(str(text or "")),
             "api_latency_sec": latency,
@@ -3073,6 +3091,10 @@ class SmartConverter:
         except Exception:
             text = ""
         usage = getattr(response, "usage", None)
+        try:
+            _stash_md_for_local_download(_strip_code_fences, locals().get("pdf_path") or locals().get("filename") or "donusen_eser")
+        except Exception:
+            pass
         return {
             "markdown": _strip_code_fences(text),
             "api_latency_sec": latency,
@@ -4006,7 +4028,7 @@ class SmartConverter:
                     txt = (resp.text or "").strip()
                     um = getattr(resp, "usage_metadata", None)
                     in_tok = int(getattr(um, "prompt_token_count", 0) or 1200)
-                    out_tok = int(getattr(um, "candidates_token_count", 0) or max(1, len(txt) // 3))
+                    out_tok = int((getattr(um, "candidates_token_count", 0) or max(1, len(txt) // 3)) + (getattr(um, "thoughts_token_count", 0) or 0))
                     return pno, txt, in_tok, out_tok, time.time() - t0, 0
                 except Exception as exc:
                     last_err = exc
@@ -4038,19 +4060,37 @@ class SmartConverter:
         total_in, total_out, rate_waits = 0, 0, 0
         t_start = time.time()
 
+        # _WALLET_HARD_STOP_CHECK_
+        try:
+            from modules import cloud_wallet as _cw_guard
+            _ok_s, _rem_n, _fl_n = _cw_guard.check_can_spend()
+            if not _ok_s:
+                raise RuntimeError(f"GÜVENLİK ŞALTERİ: Tahmini bakiye (${_rem_n:.2f}) sınırın (${_fl_n:.2f}) altına indiği için Cloud OCR durduruldu!")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         pages_to_run = list(range(start_page, end_page + 1))
-        for i in range(0, len(pages_to_run), chunk_size):
-            batch_pnos = pages_to_run[i : i + chunk_size]
-            rendered = []
-            for pno in batch_pnos:
-                page = doc[pno - 1]
-                pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
-                rendered.append((pno, pix.tobytes("jpeg", jpg_quality=80)))
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-                futs = {ex.submit(_ocr_single, pno, b): (pno, len(b)) for pno, b in rendered}
-                for fut in concurrent.futures.as_completed(futs):
-                    pno, img_len = futs[fut]
+        _fast_workers = max(int(max_workers), 32)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_fast_workers) as ex:
+            futs = {}
+            _p_iter = iter(pages_to_run)
+            def _feed_next():
+                while len(futs) < (_fast_workers * 2):
+                    _np = next(_p_iter, None)
+                    if _np is None:
+                        break
+                    _pg = doc[_np - 1]
+                    _px = _pg.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+                    _jb = _px.tobytes("jpeg", jpg_quality=78)
+                    _px = None
+                    futs[ex.submit(_ocr_single, _np, _jb)] = (_np, len(_jb))
+            _feed_next()
+            while futs:
+                _done_s, _ = concurrent.futures.wait(list(futs.keys()), return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in _done_s:
+                    pno, img_len = futs.pop(fut)
+                    _feed_next()
                     pno, txt, in_tok, out_tok, dt, rw = fut.result()
                     results[pno] = txt
                     done_count += 1
@@ -4090,6 +4130,10 @@ class SmartConverter:
         ordered_pages = [f"<!-- Sayfa {p} -->" + nl + nl + str(results.get(p, "")) for p in pages_to_run]
         full_md = (nl + nl + "---" + nl + nl).join(ordered_pages)
         cost_usd = (total_in * 0.10 + total_out * 0.40) / 1_000_000
+        try:
+            _stash_md_for_local_download(full_md, locals().get("pdf_path") or locals().get("filename") or "donusen_eser")
+        except Exception:
+            pass
         return {
             "markdown": full_md,
             "text": full_md,
