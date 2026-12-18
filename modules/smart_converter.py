@@ -817,6 +817,7 @@ def render_pdf_page_png(
         pix = page.get_pixmap(dpi=dpi, alpha=False)
         return pix.tobytes("png")
     finally:
+        total_doc_pages = len(doc) if 'doc' in locals() else len(locals().get('_all_target_pages', pages_to_run))
         doc.close()
 
 
@@ -4006,8 +4007,8 @@ class SmartConverter:
                 try:
                     client = _get_vertex_client()
                     import os as _os
-                    _tier = _os.environ.get('CLOUD_OCR_TIER', 'neon')
-                    _candidates = ['gemini-4-carbon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro', 'gemini-4-neon'] if _tier == 'pro' else ['gemini-4-neon']
+                    _tier = _os.environ.get('CLOUD_OCR_TIER', 'fast').strip().lower()
+                    _candidates = ['gemini-2.5-pro', 'gemini-3.1-pro-preview', 'gemini-4-carbon'] if _tier == 'pro' else ['gemini-2.5-flash-lite', 'gemini-2.0-flash-lite', 'gemini-2.5-flash']
                     resp = None
                     for _m_idx, _cand_model in enumerate(_candidates):
                         try:
@@ -4017,11 +4018,11 @@ class SmartConverter:
                                     types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
                                     prompt_text,
                                 ],
-                                config=types.GenerateContentConfig(temperature=0.1, thinking_config={'thinking_level': 'LOW'}),
+                                config=types.GenerateContentConfig(temperature=0.1, thinking_config=({'thinking_budget': 0} if ('2.5' in _cand_model or 'lite' in _cand_model) else {'thinking_level': 'LOW'})),
                             )
                             break
                         except Exception as _me:
-                            if _m_idx < len(_candidates) - 1 and any(k in str(_me) for k in ('404', 'NOT_FOUND', 'THINKING_LEVEL', '400')):
+                            if _m_idx < len(_candidates) - 1 and any(k in str(_me) for k in ('404', 'NOT_FOUND', 'THINKING', 'BUDGET', 'INVALID_ARGUMENT', '400')):
                                 continue
                             raise
 
@@ -4058,6 +4059,7 @@ class SmartConverter:
         results = {}
         done_count = 0
         total_in, total_out, rate_waits = 0, 0, 0
+        total_doc_pages = len(doc)
         t_start = time.time()
 
         # _WALLET_HARD_STOP_CHECK_
