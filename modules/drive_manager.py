@@ -57,6 +57,7 @@ class DriveDuplicateResult:
     match_reason: str = ""
     file_id: str = ""
     file_name: str = ""
+    relative_path: str = ""
     mime_type: str = ""
     web_view_link: str = ""
     is_markdown: bool = False
@@ -69,11 +70,15 @@ class DriveDuplicateResult:
 
 @dataclass
 class DriveUploadResult:
-    """Google Drive yükleme sonucu."""
+    """Google Drive 4 katmanlı arşiv yükleme sonucu."""
 
     success: bool = False
     file_id: str = ""
     file_name: str = ""
+    relative_path: str = ""
+    century_folder: str = ""
+    author_folder: str = ""
+    book_folder: str = ""
     web_view_link: str = ""
     updated_existing: bool = False
     error: str = ""
@@ -104,6 +109,110 @@ def compute_pdf_hashes(data: bytes) -> Tuple[str, str]:
         sha.update(chunk)
         md5.update(chunk)
     return sha.hexdigest(), md5.hexdigest()
+
+
+_EASTERN_DIGITS_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+SYSTEM_FOLDER_NAME = "sistem_verisi"
+ARCHIVE_INDEX_FILENAME = "arsiv_indeksi.json"
+UNKNOWN_CENTURY_FOLDER = "00_Asri_Belirsiz_Eserler"
+
+
+def _sanitize_drive_name(name: str, max_length: int = 150) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).rstrip(". ")
+    return (cleaned or "document")[:max_length]
+
+
+def compute_archive_hierarchy(
+    metadata: Optional[Dict[str, Any]],
+    source_filename: str = "",
+) -> Dict[str, Any]:
+    """Eski CenturyArchiver 4 katmanlı Drive klasör hiyerarşisini hesaplar:
+    1. Asır Klasörü: `08_Hicri_8_Asir (Miladi_14_YY)` veya `00_Asri_Belirsiz_Eserler`
+    2. Müellif Klasörü: `<Arapça Müellif> (ت <HicriYıl> هـ)` veya `مؤلف غير معروف`
+    3. Kitap Klasörü: Cilt ekinden arındırılmış saf Arapça kitap adı
+    """
+    meta = dict(metadata or {})
+    try:
+        from modules.arabic_utils import (
+            clean_book_title,
+            extract_death_year,
+            strip_author_death_suffix,
+        )
+    except Exception:
+        clean_book_title = lambda s: str(s or "").strip()  # type: ignore[assignment]
+        extract_death_year = lambda s: None  # type: ignore[assignment]
+        strip_author_death_suffix = lambda s: str(s or "").strip()  # type: ignore[assignment]
+
+    # 1. Hicrî vefat yılı ve Asır Klasörü
+    raw_vh = str(meta.get("vefat_hicri") or "").strip().translate(_EASTERN_DIGITS_MAP)
+    raw_vm = str(meta.get("vefat_miladi") or "").strip().translate(_EASTERN_DIGITS_MAP)
+    raw_muellif = str(
+        meta.get("muellif_arapca") or meta.get("muellif") or ""
+    ).strip()
+
+    m_vh = re.search(r"(\d{1,4})", raw_vh)
+    m_vm = re.search(r"(\d{1,4})", raw_vm)
+    if not m_vh and raw_muellif:
+        parsed_d = extract_death_year(raw_muellif)
+        if parsed_d and parsed_d[1] == "hicri":
+            m_vh = re.match(r"(\d{1,4})", str(parsed_d[0]))
+        elif parsed_d and not m_vm:
+            m_vm = re.match(r"(\d{1,4})", str(parsed_d[0]))
+
+    hicri_year = int(m_vh.group(1)) if m_vh and 1 <= int(m_vh.group(1)) <= 1600 else 0
+    miladi_year = int(m_vm.group(1)) if m_vm and 500 <= int(m_vm.group(1)) <= 2200 else 0
+
+    if hicri_year > 0:
+        hicri_asir = (hicri_year - 1) // 100 + 1
+        eff_miladi = miladi_year or (hicri_year - (hicri_year // 33) + 622)
+        miladi_yy = (eff_miladi - 1) // 100 + 1
+        century_folder = f"{hicri_asir:02d}_Hicri_{hicri_asir}_Asir (Miladi_{miladi_yy}_YY)"
+    else:
+        hicri_asir = 0
+        miladi_yy = 0
+        century_folder = UNKNOWN_CENTURY_FOLDER
+
+    # 2. Müellif Klasörü (yalnızca Arapça + vefat yılı)
+    unknown_authors = {"", "-", "?", "Müellifi Belirsiz", "Bilinmeyen Müellif", "Belirsiz"}
+    if raw_muellif in unknown_authors:
+        base_author = "مؤلف غير معروف"
+    else:
+        base_author = strip_author_death_suffix(raw_muellif) or raw_muellif
+
+    if hicri_year > 0:
+        author_raw = f"{base_author} (ت {hicri_year} هـ)"
+    elif miladi_year > 0:
+        author_raw = f"{base_author} (ت {miladi_year} م)"
+    else:
+        author_raw = base_author
+    author_folder = _sanitize_drive_name(author_raw, max_length=150)
+
+    # 3. Kitap Klasörü (cilt eklerinden arındırılmış saf Arapça eser adı)
+    raw_book = str(
+        meta.get("ana_kitap_adi_ar")
+        or meta.get("kisa_kitap_adi_arapca")
+        or meta.get("kitap_adi_arapca")
+        or ""
+    ).strip()
+    cleaned_book = clean_book_title(raw_book) if raw_book else ""
+    if not cleaned_book:
+        src_stem = Path(str(source_filename or meta.get("kaynak_dosya") or "")).stem.strip()
+        cleaned_book = clean_book_title(src_stem) or src_stem or "كتاب_بدون_عنوان"
+    book_folder = _sanitize_drive_name(cleaned_book, max_length=150)
+
+    cilt_raw = str(meta.get("cilt_no") or "1").translate(_EASTERN_DIGITS_MAP)
+    m_cilt = re.search(r"\d+", cilt_raw)
+    cilt_no = max(1, int(m_cilt.group(0))) if m_cilt else 1
+
+    return {
+        "century_folder": century_folder,
+        "author_folder": author_folder,
+        "book_folder": book_folder,
+        "hicri_asir": hicri_asir,
+        "miladi_yy": miladi_yy,
+        "cilt_no": cilt_no,
+    }
 
 
 def _escape_query_value(value: str) -> str:
@@ -598,6 +707,26 @@ class DriveManager:
             if best_md5 is not None:
                 return self._make_match(best_md5, "source_md5", pdf_sha256, pdf_md5)
 
+            # Katman 1C: sistem_verisi/arsiv_indeksi.json içindeki eski SHA-256 kayıtlarını kontrol et
+            idx_hit = self._check_archive_index_by_sha256(pdf_sha256)
+            if idx_hit is not None:
+                return DriveDuplicateResult(
+                    found=True,
+                    match_reason="arsiv_indeksi_sha256",
+                    file_id=idx_hit["file_id"],
+                    file_name=idx_hit["file_name"],
+                    relative_path=idx_hit["relative_path"],
+                    mime_type="text/markdown",
+                    web_view_link=(
+                        f"https://drive.google.com/file/d/{idx_hit['file_id']}/view"
+                        if idx_hit["file_id"]
+                        else ""
+                    ),
+                    is_markdown=True,
+                    pdf_sha256=pdf_sha256,
+                    pdf_md5=pdf_md5,
+                )
+
             # Katman 2: Hedef klasördeki dosyaları tara (md5Checksum, aynı ad PDF / .md, original_pdf_name)
             folder_files = self._list_folder_files(self.folder_id, fields=fields)
             orig_lower = original_filename.strip().lower()
@@ -713,6 +842,291 @@ class DriveManager:
                 break
         return results
 
+    def _list_subfolders(self, parent_id: str) -> List[Dict[str, Any]]:
+        q = (
+            f"'{_escape_query_value(parent_id)}' in parents "
+            "and mimeType = 'application/vnd.google-apps.folder' "
+            "and trashed = false"
+        )
+        resp = (
+            self._service.files()
+            .list(
+                q=q,
+                spaces="drive",
+                fields="files(id, name)",
+                pageSize=500,
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        return resp.get("files") or []
+
+    def _get_or_create_folder(self, folder_name: str, parent_id: str) -> Tuple[str, str]:
+        """Verilen isimde alt klasörü bulur; yoksa oluşturur. `(folder_id, actual_name)` döndürür."""
+        safe = _sanitize_drive_name(folder_name, max_length=150)
+        q = (
+            f"name = '{_escape_query_value(safe)}' "
+            f"and '{_escape_query_value(parent_id)}' in parents "
+            "and mimeType = 'application/vnd.google-apps.folder' "
+            "and trashed = false"
+        )
+        resp = (
+            self._service.files()
+            .list(
+                q=q,
+                spaces="drive",
+                fields="files(id, name)",
+                pageSize=5,
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        files = resp.get("files") or []
+        if files:
+            return str(files[0]["id"]), str(files[0]["name"])
+        created = (
+            self._service.files()
+            .create(
+                body={
+                    "name": safe,
+                    "mimeType": "application/vnd.google-apps.folder",
+                    "parents": [parent_id],
+                },
+                fields="id, name",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        return str(created["id"]), str(created["name"])
+
+    def _find_or_create_author_folder(
+        self, century_folder_id: str, author_folder_name: str
+    ) -> Tuple[str, str]:
+        """Aynı asır klasöründe farklı yazımla açılmış aynı müellif klasörünü yeniden kullanır."""
+        try:
+            from modules.arabic_utils import author_folders_match
+
+            existing = self._list_subfolders(century_folder_id)
+            for item in existing:
+                cand_name = str(item.get("name") or "")
+                if cand_name == author_folder_name or author_folders_match(
+                    cand_name, author_folder_name
+                ):
+                    return str(item["id"]), cand_name
+        except Exception:
+            pass
+        return self._get_or_create_folder(author_folder_name, century_folder_id)
+
+    def _find_or_create_book_folder(
+        self, author_folder_id: str, book_folder_name: str
+    ) -> Tuple[str, str]:
+        """Aynı müellif klasöründe normalize Arapça eşleşen kitap klasörünü yeniden kullanır."""
+        try:
+            from modules.arabic_utils import book_titles_match
+
+            existing = self._list_subfolders(author_folder_id)
+            for item in existing:
+                cand_name = str(item.get("name") or "")
+                if cand_name == book_folder_name or book_titles_match(
+                    cand_name, book_folder_name
+                ):
+                    return str(item["id"]), cand_name
+        except Exception:
+            pass
+        return self._get_or_create_folder(book_folder_name, author_folder_id)
+
+    def _read_archive_index(self) -> Tuple[Dict[str, Any], Optional[str], Optional[str]]:
+        """`sistem_verisi/arsiv_indeksi.json` dosyasını okur; `(data, system_folder_id, index_file_id)` döndürür."""
+        default_data: Dict[str, Any] = {
+            "surum": "1.0",
+            "guncelleme_tarihi": datetime.now(timezone.utc).isoformat(),
+            "kitaplar": [],
+        }
+        try:
+            q_sys = (
+                f"name = '{SYSTEM_FOLDER_NAME}' "
+                f"and '{_escape_query_value(self.folder_id)}' in parents "
+                "and mimeType = 'application/vnd.google-apps.folder' "
+                "and trashed = false"
+            )
+            sys_resp = (
+                self._service.files()
+                .list(
+                    q=q_sys,
+                    spaces="drive",
+                    fields="files(id, name)",
+                    pageSize=5,
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            sys_files = sys_resp.get("files") or []
+            if not sys_files:
+                return default_data, None, None
+            sys_id = str(sys_files[0]["id"])
+
+            q_idx = (
+                f"name = '{ARCHIVE_INDEX_FILENAME}' "
+                f"and '{_escape_query_value(sys_id)}' in parents "
+                "and trashed = false"
+            )
+            idx_resp = (
+                self._service.files()
+                .list(
+                    q=q_idx,
+                    spaces="drive",
+                    fields="files(id, name)",
+                    pageSize=5,
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            idx_files = idx_resp.get("files") or []
+            if not idx_files:
+                return default_data, sys_id, None
+            idx_id = str(idx_files[0]["id"])
+            raw_bytes, err = self.download_file_bytes(idx_id)
+            if raw_bytes and not err:
+                parsed = json.loads(raw_bytes.decode("utf-8"), strict=False)
+                if isinstance(parsed, dict) and isinstance(parsed.get("kitaplar"), list):
+                    return parsed, sys_id, idx_id
+            return default_data, sys_id, idx_id
+        except Exception:
+            return default_data, None, None
+
+    def _check_archive_index_by_sha256(self, pdf_sha256: str) -> Optional[Dict[str, str]]:
+        if not pdf_sha256:
+            return None
+        try:
+            index_data, _, _ = self._read_archive_index()
+            for book in index_data.get("kitaplar") or []:
+                for vol in book.get("ciltler") or []:
+                    if str(vol.get("sha256") or "").strip().lower() == pdf_sha256.lower():
+                        fid = str(vol.get("dosya_id") or vol.get("tam_dosya_id") or "")
+                        fname = str(vol.get("dosya_adi") or vol.get("tam_dosya_adi") or "")
+                        rel = str(vol.get("goreli_yol") or "")
+                        if fid or fname:
+                            return {
+                                "file_id": fid,
+                                "file_name": fname,
+                                "relative_path": rel,
+                            }
+        except Exception:
+            pass
+        return None
+
+    def _update_archive_index_entry(
+        self,
+        metadata: Dict[str, Any],
+        hierarchy: Dict[str, Any],
+        century_id: str,
+        author_id: str,
+        book_id: str,
+        file_id: str,
+        file_name: str,
+        relative_path: str,
+        source_sha256: str,
+        original_filename: str,
+    ) -> None:
+        """Yeni yüklenen eseri Drive'daki `sistem_verisi/arsiv_indeksi.json` içine işler."""
+        try:
+            index_data, sys_id, idx_id = self._read_archive_index()
+            if not sys_id:
+                sys_id, _ = self._get_or_create_folder(SYSTEM_FOLDER_NAME, self.folder_id)
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            cilt_no = int(hierarchy["cilt_no"])
+            vol_entry = {
+                "cilt_no": cilt_no,
+                "sha256": source_sha256,
+                "kaynak_dosya_adi": original_filename,
+                "donusturme_yontemi": "EVREN dots-ocr",
+                "dosya_adi": file_name,
+                "dosya_id": file_id,
+                "tam_dosya_adi": file_name,
+                "tam_dosya_id": file_id,
+                "goreli_yol": relative_path,
+                "kayit_tarihi": now_iso,
+            }
+
+            existing_book: Optional[Dict[str, Any]] = None
+            for b in index_data.get("kitaplar") or []:
+                if (
+                    b.get("asir_klasoru") == hierarchy["century_folder"]
+                    and b.get("muellif_klasoru") == hierarchy["author_folder"]
+                    and b.get("kitap_klasoru") == hierarchy["book_folder"]
+                ):
+                    existing_book = b
+                    break
+
+            kitap_ar = str(
+                metadata.get("kitap_adi_arapca")
+                or metadata.get("kisa_kitap_adi_arapca")
+                or hierarchy["book_folder"]
+            )
+            muellif_ar = str(metadata.get("muellif_arapca") or "")
+
+            if existing_book is not None:
+                ciltler = [
+                    c
+                    for c in (existing_book.get("ciltler") or [])
+                    if int(c.get("cilt_no", 0) or 0) != cilt_no
+                ]
+                ciltler.append(vol_entry)
+                ciltler.sort(key=lambda v: int(v.get("cilt_no", 0) or 0))
+                existing_book["ciltler"] = ciltler
+                existing_book["son_guncelleme"] = now_iso
+            else:
+                index_data.setdefault("kitaplar", []).append(
+                    {
+                        "kitap_adi_arapca": kitap_ar,
+                        "ana_kitap_adi_ar": hierarchy["book_folder"],
+                        "kitap_adi": kitap_ar,
+                        "muellif": muellif_ar,
+                        "vefat_hicri": str(metadata.get("vefat_hicri") or ""),
+                        "vefat_miladi": str(metadata.get("vefat_miladi") or ""),
+                        "hicri_asir": int(hierarchy["hicri_asir"]),
+                        "miladi_yy": int(hierarchy["miladi_yy"]),
+                        "asir_klasoru": hierarchy["century_folder"],
+                        "asir_klasoru_id": century_id,
+                        "muellif_klasoru": hierarchy["author_folder"],
+                        "muellif_klasoru_id": author_id,
+                        "kitap_klasoru": hierarchy["book_folder"],
+                        "kitap_klasoru_id": book_id,
+                        "olusturma_tarihi": now_iso,
+                        "son_guncelleme": now_iso,
+                        "ciltler": [vol_entry],
+                    }
+                )
+
+            index_data["guncelleme_tarihi"] = now_iso
+            payload = json.dumps(index_data, ensure_ascii=False, indent=2).encode("utf-8")
+            media = MediaIoBaseUpload(
+                io.BytesIO(payload), mimetype="application/json", resumable=False
+            )
+            if idx_id:
+                self._service.files().update(
+                    fileId=idx_id,
+                    media_body=media,
+                    supportsAllDrives=True,
+                ).execute()
+            else:
+                self._service.files().create(
+                    body={
+                        "name": ARCHIVE_INDEX_FILENAME,
+                        "parents": [sys_id],
+                        "mimeType": "application/json",
+                    },
+                    media_body=media,
+                    supportsAllDrives=True,
+                ).execute()
+        except Exception:
+            pass
+
     def upload_markdown(
         self,
         filename: str,
@@ -720,15 +1134,19 @@ class DriveManager:
         source_sha256: str = "",
         source_md5: str = "",
         original_pdf_name: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> DriveUploadResult:
-        """Oluşturulan `.md` dosyasını hedef Google Drive klasörüne yükler."""
+        """Oluşturulan `.md` dosyasını eski 4 katmanlı Drive hiyerarşisine yükler:
+        `Asır Klasörü / Müellif Klasörü / Kitap Klasörü / <Arapça>_جX.md`
+        ve `sistem_verisi/arsiv_indeksi.json` dosyasını günceller.
+        """
         if not self.connected or self._service is None:
             return DriveUploadResult(
                 success=False,
                 error=self.error or "Google Drive bağlı değil.",
             )
 
-        safe_name = str(filename or "Kitap.md").strip()
+        safe_name = str(filename or "document.md").strip()
         if not safe_name.lower().endswith(".md"):
             safe_name += ".md"
 
@@ -745,10 +1163,31 @@ class DriveManager:
         try:
             self._ensure_fresh_credentials()
 
-            # Hedef klasörde aynı isimli `.md` dosyası zaten varsa güncelle
+            # Eski 4 katmanlı hiyerarşi: Asır -> Müellif -> Kitap
+            hierarchy = compute_archive_hierarchy(
+                metadata=metadata,
+                source_filename=original_pdf_name or safe_name,
+            )
+            century_id, actual_century = self._get_or_create_folder(
+                hierarchy["century_folder"], self.folder_id
+            )
+            author_id, actual_author = self._find_or_create_author_folder(
+                century_id, hierarchy["author_folder"]
+            )
+            book_id, actual_book = self._find_or_create_book_folder(
+                author_id, hierarchy["book_folder"]
+            )
+            hierarchy["century_folder"] = actual_century
+            hierarchy["author_folder"] = actual_author
+            hierarchy["book_folder"] = actual_book
+
+            target_parent_id = book_id
+            relative_path = f"{actual_century}/{actual_author}/{actual_book}/{safe_name}"
+
+            # Kitap klasöründe aynı isimli dosya varsa üzerine güncelle
             q_existing = (
                 f"name = '{_escape_query_value(safe_name)}' "
-                f"and '{_escape_query_value(self.folder_id)}' in parents "
+                f"and '{_escape_query_value(target_parent_id)}' in parents "
                 "and trashed = false"
             )
             existing_resp = (
@@ -772,7 +1211,7 @@ class DriveManager:
             )
 
             if existing_files:
-                file_id = existing_files[0]["id"]
+                file_id = str(existing_files[0]["id"])
                 update_body: Dict[str, Any] = {"name": safe_name}
                 if app_props:
                     update_body["appProperties"] = app_props
@@ -787,38 +1226,57 @@ class DriveManager:
                     )
                     .execute()
                 )
-                return DriveUploadResult(
-                    success=True,
-                    file_id=str(updated.get("id") or file_id),
-                    file_name=str(updated.get("name") or safe_name),
-                    web_view_link=self._build_file_link(updated),
-                    updated_existing=True,
+                final_id = str(updated.get("id") or file_id)
+                final_name = str(updated.get("name") or safe_name)
+                final_link = self._build_file_link(updated)
+                updated_existing = True
+            else:
+                create_body: Dict[str, Any] = {
+                    "name": safe_name,
+                    "parents": [target_parent_id],
+                    "mimeType": "text/markdown",
+                }
+                if app_props:
+                    create_body["appProperties"] = app_props
+                created = (
+                    self._service.files()
+                    .create(
+                        body=create_body,
+                        media_body=media,
+                        fields="id, name, webViewLink",
+                        supportsAllDrives=True,
+                    )
+                    .execute()
                 )
+                final_id = str(created.get("id") or "")
+                final_name = str(created.get("name") or safe_name)
+                final_link = self._build_file_link(created)
+                updated_existing = False
 
-            create_body: Dict[str, Any] = {
-                "name": safe_name,
-                "parents": [self.folder_id],
-                "mimeType": "text/markdown",
-            }
-            if app_props:
-                create_body["appProperties"] = app_props
-
-            created = (
-                self._service.files()
-                .create(
-                    body=create_body,
-                    media_body=media,
-                    fields="id, name, webViewLink",
-                    supportsAllDrives=True,
-                )
-                .execute()
+            # Arşiv indeksini güncelle (`sistem_verisi/arsiv_indeksi.json`)
+            self._update_archive_index_entry(
+                metadata=metadata or {},
+                hierarchy=hierarchy,
+                century_id=century_id,
+                author_id=author_id,
+                book_id=book_id,
+                file_id=final_id,
+                file_name=final_name,
+                relative_path=relative_path,
+                source_sha256=source_sha256,
+                original_filename=original_pdf_name or safe_name,
             )
+
             return DriveUploadResult(
                 success=True,
-                file_id=str(created.get("id") or ""),
-                file_name=str(created.get("name") or safe_name),
-                web_view_link=self._build_file_link(created),
-                updated_existing=False,
+                file_id=final_id,
+                file_name=final_name,
+                relative_path=relative_path,
+                century_folder=actual_century,
+                author_folder=actual_author,
+                book_folder=actual_book,
+                web_view_link=final_link,
+                updated_existing=updated_existing,
             )
         except Exception as exc:
             return DriveUploadResult(

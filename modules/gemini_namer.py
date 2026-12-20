@@ -872,25 +872,65 @@ def _yaml_quote(value: Any) -> str:
     return json.dumps(_clean_text(value), ensure_ascii=False)
 
 
+def _compute_hijri_century_info(vefat_hicri: str, vefat_miladi: str = "") -> Tuple[int, int, str]:
+    """Hicrî vefat yılından `(hicri_asir, miladi_yy, asir_klasoru)` hesaplar (eski CenturyArchiver formülü)."""
+    h_year = _to_int(vefat_hicri, min_value=1, max_value=1600)
+    if h_year:
+        h_asir = (h_year - 1) // 100 + 1
+        m_year = _to_int(vefat_miladi, min_value=500, max_value=2200) or (
+            h_year - (h_year // 33) + 622
+        )
+        m_yy = (m_year - 1) // 100 + 1
+        return h_asir, m_yy, f"{h_asir:02d}_Hicri_{h_asir}_Asir (Miladi_{m_yy}_YY)"
+    return 0, 0, "00_Asri_Belirsiz_Eserler"
+
+
+def _arabic_volume_label(cilt_no: int) -> str:
+    n = max(1, int(cilt_no or 1))
+    ordinals = {
+        1: "الجزء الأول", 2: "الجزء الثاني", 3: "الجزء الثالث", 4: "الجزء الرابع",
+        5: "الجزء الخامس", 6: "الجزء السادس", 7: "الجزء السابع", 8: "الجزء الثامن",
+        9: "الجزء التاسع", 10: "الجزء العاشر",
+    }
+    if n in ordinals:
+        return ordinals[n]
+    return f"المجلد {n}"
+
+
 def build_frontmatter(metadata: Dict[str, Any], source_filename: str) -> str:
-    """Markdown dosyasının başına eklenecek YAML frontmatter bloğunu üretir."""
+    """Markdown dosyasının başına eklenecek standart Arapça YAML frontmatter bloğunu üretir."""
     cilt = _to_int(metadata.get("cilt_no")) or 1
+    vefat_h = str(metadata.get("vefat_hicri") or "")
+    vefat_m = str(metadata.get("vefat_miladi") or "")
+    h_asir, m_yy, asir_klasoru = _compute_hijri_century_info(vefat_h, vefat_m)
+    cilt_ar = str(metadata.get("cilt_adi_arapca") or _arabic_volume_label(cilt))
+    kitap_ar = str(metadata.get("kitap_adi_arapca") or "")
+    kisa_ar = str(metadata.get("kisa_kitap_adi_arapca") or kitap_ar)
+    muellif_ar = str(metadata.get("muellif_arapca") or "")
     source = "Gemini" if metadata.get("metadata_source") == "gemini" else "Yerel yedek"
-    fields: List[Tuple[str, str]] = [
-        ("kitap_adi_arapca", str(metadata.get("kitap_adi_arapca") or "")),
-        ("kisa_kitap_adi_arapca", str(metadata.get("kisa_kitap_adi_arapca") or "")),
-        ("kitap_adi_turkce_latin", str(metadata.get("kitap_adi_turkce_latin") or "")),
-        ("muellif_arapca", str(metadata.get("muellif_arapca") or "")),
-        ("muellif_latin", str(metadata.get("muellif_latin") or "")),
-        ("vefat_hicri", str(metadata.get("vefat_hicri") or "")),
-        ("vefat_miladi", str(metadata.get("vefat_miladi") or "")),
-        ("cilt_no", str(cilt)),
+    fields: List[Tuple[str, Any]] = [
+        ("kitap_adi_arapca", kitap_ar),
+        ("ana_kitap_adi_ar", kisa_ar),
+        ("muellif_arapca", muellif_ar),
+        ("vefat_hicri", vefat_h),
+        ("vefat_miladi", vefat_m),
+        ("hicri_asir", h_asir),
+        ("miladi_yy", m_yy),
+        ("asir_klasoru", asir_klasoru),
+        ("cilt_no", cilt),
+        ("cilt_adi_arapca", cilt_ar),
         ("kaynak_dosya", str(source_filename or metadata.get("kaynak_dosya") or "")),
         ("ocr_motoru", "EVREN dots-ocr"),
         ("metadata_kaynagi", source),
-        ("olusturma_tarihi", datetime.now().strftime("%Y-%m-%d")),
+        ("arsiv_tarihi", datetime.now().strftime("%Y-%m-%d")),
     ]
-    lines = ["---"] + [f"{key}: {_yaml_quote(value)}" for key, value in fields] + ["---"]
+    lines = ["---"]
+    for key, value in fields:
+        if isinstance(value, int):
+            lines.append(f"{key}: {value}")
+        else:
+            lines.append(f"{key}: {_yaml_quote(value)}")
+    lines.append("---")
     return "\n".join(lines)
 
 
@@ -923,46 +963,36 @@ def _strip_placeholder_h1(markdown: str, metadata: Dict[str, Any]) -> str:
 
 
 def build_title_card(metadata: Dict[str, Any], source_filename: str) -> str:
-    """Markdown içindeki H1 kitap başlık kartını üretir."""
+    """Markdown içindeki yalnızca Arapça H1 kitap başlık kartını üretir."""
     title_ar = _clean_text(metadata.get("kitap_adi_arapca"))
-    title_latin = _clean_text(metadata.get("kitap_adi_turkce_latin"))
-    heading = title_ar or title_latin or "Kitap"
+    heading = title_ar or Path(str(source_filename or "document")).stem
 
-    author_ar = _clean_text(metadata.get("muellif_arapca"))
-    author_latin = _clean_text(metadata.get("muellif_latin"))
-    if author_ar and author_latin:
-        author = f"{author_ar} — {author_latin}"
-    else:
-        author = author_ar or author_latin or "—"
+    author_ar = _clean_text(metadata.get("muellif_arapca")) or "—"
 
     hicri = _clean_text(metadata.get("vefat_hicri"))
     miladi = _clean_text(metadata.get("vefat_miladi"))
+    h_asir, m_yy, _ = _compute_hijri_century_info(hicri, miladi)
     if hicri and miladi:
-        death = f"{hicri} H / {miladi} M"
+        death = f"{hicri} هـ / {miladi} م"
     elif hicri:
-        death = f"{hicri} H"
+        death = f"{hicri} هـ"
     elif miladi:
-        death = f"{miladi} M"
+        death = f"{miladi} م"
     else:
         death = "—"
 
     cilt = _to_int(metadata.get("cilt_no")) or 1
-    source = _clean_text(source_filename or metadata.get("kaynak_dosya") or "—")
-    source = source.replace("`", "'")
+    cilt_ar = _clean_text(metadata.get("cilt_adi_arapca")) or _arabic_volume_label(cilt)
+    source = _clean_text(source_filename or metadata.get("kaynak_dosya") or "—").replace("`", "'")
+    donem = f"القرن {h_asir} هـ / {m_yy} م" if h_asir > 0 else "—"
 
     lines = [
         f"# {heading}",
         "",
+        f"> **المؤلف:** {author_ar} ({death})",
+        f"> **المجلد:** {cilt_ar} ({cilt}) · **العصر:** {donem}",
+        f"> **المصدر:** `{source}` · **OCR:** EVREN `dots-ocr`",
     ]
-    if title_latin and title_latin != heading:
-        lines.extend([f"> **{title_latin}**", ">"])
-    lines.extend(
-        [
-            f"> **Müellif:** {author}",
-            f"> **Vefat:** {death} · **Cilt:** {cilt}",
-            f"> **Kaynak:** `{source}` · **OCR:** EVREN `dots-ocr`",
-        ]
-    )
     return "\n".join(lines)
 
 

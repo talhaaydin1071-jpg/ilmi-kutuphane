@@ -966,6 +966,7 @@ def _match_reason_label(reason: str) -> str:
     labels = {
         "source_sha256": "SHA-256 parmak izi",
         "source_md5": "MD5 parmak izi",
+        "arsiv_indeksi_sha256": "Arşiv indeksi (SHA-256)",
         "md5Checksum": "Drive MD5 özeti",
         "original_pdf_name": "Kaynak PDF adı",
         "filename_md": "Aynı adlı Markdown",
@@ -1676,6 +1677,8 @@ def _render_drive_duplicate_card(
     drive_mgr: DriveManager,
 ) -> None:
     drive_file_name = str(dup.get("file_name") or "Mevcut Dosya.md")
+    drive_rel_path = str(dup.get("relative_path") or "").strip()
+    display_drive_name = drive_rel_path or drive_file_name
     drive_file_id = str(dup.get("file_id") or "")
     web_link = str(dup.get("web_view_link") or "")
     uploaded_name = str(dup.get("uploaded_name") or "")
@@ -1700,7 +1703,7 @@ def _render_drive_duplicate_card(
               </div>
             </div>
             <div class="ik-dup-file-box">
-              <div class="ik-dup-file-name">{_esc(drive_file_name)}</div>
+              <div class="ik-dup-file-name">{_esc(display_drive_name)}</div>
               <span class="ik-dup-match-tag">Eşleşme: {_esc(match_label)}</span>
             </div>
             """
@@ -2048,12 +2051,13 @@ def execute_conversion(
                     notebooklm_zip, notebooklm_chunks = b"", []
                 notebooklm_zip_name = build_notebooklm_zip_name(final_meta, filename)
 
-                # PDF DOSYALARI -> GOOGLE DRIVE'A OTOMATİK YÜKLEME
+                # PDF DOSYALARI -> GOOGLE DRIVE'A 4 KATMANLI OTOMATİK YÜKLEME
                 drive_upload_info: Dict[str, Any] = {
                     "uploaded": False,
                     "auto": False,
                     "file_id": "",
                     "file_name": "",
+                    "relative_path": "",
                     "web_view_link": "",
                     "error": "",
                 }
@@ -2061,7 +2065,7 @@ def execute_conversion(
                     update(
                         pages_after_file,
                         fixed_before,
-                        f"**{_esc(filename)}** · Google Drive'a otomatik kaydediliyor…",
+                        f"**{_esc(filename)}** · Google Drive arşivine (Asır/Müellif/Kitap) kaydediliyor…",
                         last_preview,
                         cache_overall=cache_after_file,
                     )
@@ -2071,12 +2075,14 @@ def execute_conversion(
                         source_sha256=pdf_sha256,
                         source_md5=pdf_md5,
                         original_pdf_name=filename,
+                        metadata=final_meta,
                     )
                     drive_upload_info = {
                         "uploaded": bool(up_res.success),
                         "auto": True,
                         "file_id": up_res.file_id,
                         "file_name": up_res.file_name,
+                        "relative_path": up_res.relative_path,
                         "web_view_link": up_res.web_view_link,
                         "error": up_res.error,
                     }
@@ -2089,6 +2095,7 @@ def execute_conversion(
                                 match_reason="source_sha256",
                                 file_id=up_res.file_id,
                                 file_name=up_res.file_name,
+                                relative_path=up_res.relative_path,
                                 mime_type="text/markdown",
                                 web_view_link=up_res.web_view_link,
                                 is_markdown=True,
@@ -2255,6 +2262,16 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
             f"{_esc(save_error[:300])}</div>"
         )
 
+    drive_path_html = ""
+    drive_rel = str(drive_info.get("relative_path") or "").strip()
+    if drive_info.get("uploaded") and drive_rel:
+        drive_path_html = (
+            '<div class="ik-meta-item ik-meta-span-2">'
+            '<div class="ik-meta-label">Google Drive Arşiv Yolu</div>'
+            f'<div class="ik-meta-value"><span class="ik-path">{_esc(drive_rel)}</span></div>'
+            "</div>"
+        )
+
     output_display = _display_output_path(str(res.get("output_path") or ""))
     stats = res.get("stats") or {}
     processed = int(res.get("processed_pages", 0) or 0)
@@ -2298,6 +2315,7 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
         <div class="ik-meta-label">Yerel kayıt</div>
         <div class="ik-meta-value"><span class="ik-path">{_esc(output_display)}</span></div>
       </div>
+      {drive_path_html}
     </div>
     {''.join(notes)}
     <div class="ik-result-stats">
@@ -2355,17 +2373,19 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
                             else "Google Drive bağlı değil (sol yan panelden kontrol edin)."
                         ),
                     ):
-                        with st.spinner("Google Drive'a yükleniyor…"):
+                        with st.spinner("Google Drive arşivine yükleniyor…"):
                             up_res = drive_mgr.upload_markdown(
                                 filename=filename,
                                 markdown_text=str(res.get("markdown") or ""),
                                 original_pdf_name=source_name,
+                                metadata=meta,
                             )
                         res["drive_upload"] = {
                             "uploaded": bool(up_res.success),
                             "auto": False,
                             "file_id": up_res.file_id,
                             "file_name": up_res.file_name,
+                            "relative_path": up_res.relative_path,
                             "web_view_link": up_res.web_view_link,
                             "error": up_res.error,
                         }
