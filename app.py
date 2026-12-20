@@ -882,13 +882,14 @@ def resolve_gemini_key() -> Tuple[str, str]:
     override = str(st.session_state.get("gemini_api_key_override", "") or "").strip()
     if override:
         return override, "oturum"
-    for env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEYS"):
+    for env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GCP_CLOUD_API_KEY", "GEMINI_API_KEYS"):
         env_raw = os.getenv(env_key, "").strip()
         if env_raw:
             return env_raw, f"ortam ({env_key})"
     for sec_key in (
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GCP_CLOUD_API_KEY",
         "GEMINI_API_KEYS",
         "gemini_api_key",
         "google_api_key",
@@ -897,7 +898,7 @@ def resolve_gemini_key() -> Tuple[str, str]:
         if secret_raw:
             return secret_raw, f"Streamlit secrets ({sec_key})"
     settings = load_settings_json(SETTINGS_PATH)
-    for field in ("gemini_api_key", "google_api_key"):
+    for field in ("gemini_api_key", "google_api_key", "gcp_cloud_api_key"):
         raw = str(settings.get(field) or "").strip()
         if raw:
             return raw, f"ayarlar.json ({field})"

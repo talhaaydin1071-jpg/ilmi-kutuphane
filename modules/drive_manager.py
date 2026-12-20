@@ -381,6 +381,30 @@ class DriveManager:
             self.error = "Google Drive hedef klasör ID tanımlı değil (ayarlar.json)."
             return
 
+        # 1. Eski çalışan `modules.gdrive_manager.load_storage_manager_from_env` yolunu birebir dene
+        try:
+            from modules.gdrive_manager import load_storage_manager_from_env
+
+            legacy_sm = load_storage_manager_from_env(
+                drive_root_folder_id=self.folder_id,
+                settings_file=SETTINGS_PATH,
+                oauth_token_file=TOKEN_PATH,
+            )
+            if legacy_sm.is_drive_connected and legacy_sm.service is not None:
+                self._service = legacy_sm.service
+                self._credentials = getattr(legacy_sm, "_credentials", None)
+                self._token_save_path = getattr(legacy_sm, "oauth_token_save_path", None)
+                self.auth_method = str(getattr(legacy_sm, "auth_method", "oauth2") or "oauth2")
+                self.auth_source = str(getattr(legacy_sm, "auth_source", "gdrive_manager") or "gdrive_manager")
+                self.folder_name = str(getattr(legacy_sm, "drive_root_folder_name", "") or "")
+                self.user_email = str(getattr(legacy_sm, "drive_user_email", "") or "")
+                self.user_name = str(getattr(legacy_sm, "drive_user_name", "") or "")
+                self.connected = True
+                self.error = ""
+                return
+        except Exception:
+            pass
+
         oauth_errors: List[str] = []
         for token_dict, token_source, token_path in _iter_oauth_token_candidates():
             try:

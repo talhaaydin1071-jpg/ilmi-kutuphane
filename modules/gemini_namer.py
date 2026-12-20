@@ -429,7 +429,7 @@ KESİN KURALLAR:
 7. "muellif_latin": Her zaman boş string "" bırak (Türkçe veya Latin harfli ad yazma).
 8. "vefat_hicri" ve "vefat_miladi": Sadece rakam (örn. "758", "1357"). Bilinmiyorsa "".
 9. "cilt_no": İç kapakta "المجلد السابع عشر" gibi açık bir cilt ifadesi varsa onu rakama çevir (17). Yoksa dosya adı anlamlıysa oradaki cilt bilgisini kullan. O da yoksa "1".
-10. "onerilen_dosya_adi": Kesinlikle Türkçe veya Latin harfli kitap adı KULLANMA. Yalnızca temiz Arapça kısa kitap adı ve cilt bilgisiyle şu kalıba tam uy: "{{cilt_no_2haneli}}_{{kisa_kitap_adi_arapca}}_ج{{cilt_no}}.md" (örnek: "01_الفتاوى_الكبرى_ج1.md"). Boşluk yerine "_" kullan; yasaklı karakterleri (< > : " / \\ | ? *) kullanma.
+10. "onerilen_dosya_adi": Kesinlikle Türkçe veya Latin harfli kitap adı KULLANMA. Yalnızca temiz Arapça kısa kitap adı ve cilt bilgisiyle şu kalıba tam uy: "{{kisa_kitap_adi_arapca}}_ج{{cilt_no}}.md" (örnek: "الفتاوى_الكبرى_ج1.md"). Boşluk yerine "_" kullan; yasaklı karakterleri (< > : " / \\ | ? *) kullanma.
 11. Kapak sayfasında OCR kaynaklı harf bozulmaları olabilir (örneğin 'شرح الهداية' yerine 'شرح الهلالات' veya 'غاية البيان' yerine 'غاية النبيين' yazmış olabilir). İlk sayfalardaki müellif adından, vefat tarihinden, bab başlıklarından ve iktibas edilen kaynaklardan kitabın GERÇEK klasik Arapça adını tespit et.
 12. Yalnızca JSON döndür. Açıklama, giriş cümlesi veya ```markdown çiti ekleme.
 
@@ -552,35 +552,53 @@ def _call_gemini_json(
         return None, "", "google-genai SDK types modülü bulunamadı"
 
     errors: List[str] = []
-    try:
-        client = genai.Client(api_key=key)
-    except Exception as exc:
-        return None, "", f"Gemini istemcisi oluşturulamadı: {type(exc).__name__}: {exc}"
+    # AQ. ile başlayan anahtarlar için önce Vertex Express (`vertexai=True`), ardından AI Studio denenir;
+    # AIza... anahtarları için doğrudan AI Studio istemcisi kullanılır.
+    client_modes: List[Tuple[str, bool]] = (
+        [("Vertex Express", True), ("AI Studio", False)]
+        if key.startswith("AQ.")
+        else [("AI Studio", False)]
+    )
 
-    for model in model_names:
+    for mode_label, use_vertex in client_modes:
         try:
-            config = types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=MAX_OUTPUT_TOKENS,
-                response_mime_type="application/json",
+            client = (
+                genai.Client(vertexai=True, api_key=key)
+                if use_vertex
+                else genai.Client(api_key=key)
             )
         except Exception as exc:
-            return None, "", f"Gemini JSON yapılandırması oluşturulamadı: {type(exc).__name__}: {exc}"
-
-        try:
-            response = client.models.generate_content(
-                model=model, contents=prompt, config=config
-            )
-        except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc}"
-            errors.append(f"{model}: {detail}")
+            errors.append(f"{mode_label} istemci hatası: {type(exc).__name__}: {exc}")
             continue
 
-        text = _response_text(response)
-        data = _parse_json_response(text)
-        if data:
-            return data, model, ""
-        errors.append(f"{model}: yanıt geçerli JSON değil")
+        for model in model_names:
+            try:
+                config = types.GenerateContentConfig(
+                    temperature=0.1,
+                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                    response_mime_type="application/json",
+                )
+            except Exception as exc:
+                return None, "", f"Gemini JSON yapılandırması oluşturulamadı: {type(exc).__name__}: {exc}"
+
+            try:
+                response = client.models.generate_content(
+                    model=model, contents=prompt, config=config
+                )
+            except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{mode_label}/{model}: {detail}")
+                # Fatura/yetki (403) veya geçersiz anahtar (401) hatasında aynı istemcide diğer modelleri boşuna deneme
+                err_low = detail.lower()
+                if "permission_denied" in err_low or "api_key_invalid" in err_low or "403" in err_low or "401" in err_low:
+                    break
+                continue
+
+            text = _response_text(response)
+            data = _parse_json_response(text)
+            if data:
+                return data, model, ""
+            errors.append(f"{mode_label}/{model}: yanıt geçerli JSON değil")
 
     return None, "", " | ".join(errors)
 
@@ -722,7 +740,7 @@ def build_recommended_filename(metadata: Dict[str, Any]) -> str:
     ).strip()
     short_ar = _sanitize_component(raw_ar, max_len=70)
     if short_ar and _ARABIC_LETTER_RE.search(short_ar):
-        stem = f"{cilt:02d}_{short_ar}_ج{cilt}"
+        stem = f"{short_ar}_ج{cilt}"
         return sanitize_filename(stem + ".md")
 
     source_stem = Path(str(metadata.get("kaynak_dosya") or "")).stem.strip()
