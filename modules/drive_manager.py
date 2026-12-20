@@ -215,16 +215,22 @@ def resolve_drive_folder_id(override: str = "") -> Tuple[str, str]:
     return "", ""
 
 
-def _resolve_oauth_token() -> Tuple[Optional[Dict[str, Any]], str, Optional[Path]]:
-    """OAuth 2.0 `token.json` veya bulut `GOOGLE_TOKEN_JSON` kaynağını çözer."""
+def _iter_oauth_token_candidates() -> List[Tuple[Dict[str, Any], str, Optional[Path]]]:
+    """Mevcut tüm OAuth 2.0 token kaynaklarını öncelik sırasıyla döndürür.
+
+    Yerel `token.json` süresi dolmuş/iptal edilmişse (`invalid_grant`),
+    otomatik olarak ortam değişkeni veya `st.secrets['GOOGLE_TOKEN_JSON']`
+    kaynağını da dener.
+    """
+    candidates: List[Tuple[Dict[str, Any], str, Optional[Path]]] = []
+
     if TOKEN_PATH.exists():
         try:
             data = json.loads(TOKEN_PATH.read_text(encoding="utf-8"), strict=False)
             if isinstance(data, dict) and (data.get("refresh_token") or data.get("token")):
                 rt = str(data.get("refresh_token") or "")
-                if rt and rt in _MEMORY_TOKEN_CACHE:
-                    return _MEMORY_TOKEN_CACHE[rt], "token.json", TOKEN_PATH
-                return data, "token.json", TOKEN_PATH
+                resolved = _MEMORY_TOKEN_CACHE[rt] if (rt and rt in _MEMORY_TOKEN_CACHE) else data
+                candidates.append((resolved, "token.json", TOKEN_PATH))
         except Exception:
             pass
 
@@ -232,19 +238,42 @@ def _resolve_oauth_token() -> Tuple[Optional[Dict[str, Any]], str, Optional[Path
         parsed = _parse_json_mapping(os.getenv(env_key))
         if parsed and (parsed.get("refresh_token") or parsed.get("token")):
             rt = str(parsed.get("refresh_token") or "")
-            if rt and rt in _MEMORY_TOKEN_CACHE:
-                return _MEMORY_TOKEN_CACHE[rt], "env", None
-            return parsed, "env", None
+            resolved = _MEMORY_TOKEN_CACHE[rt] if (rt and rt in _MEMORY_TOKEN_CACHE) else parsed
+            candidates.append((resolved, f"env:{env_key}", None))
 
     for sec_key in ("GOOGLE_TOKEN_JSON", "GOOGLE_OAUTH_TOKEN_JSON"):
         parsed = _parse_json_mapping(_read_streamlit_secret(sec_key))
         if parsed and (parsed.get("refresh_token") or parsed.get("token")):
             rt = str(parsed.get("refresh_token") or "")
-            if rt and rt in _MEMORY_TOKEN_CACHE:
-                return _MEMORY_TOKEN_CACHE[rt], "Streamlit secrets", None
-            return parsed, "Streamlit secrets", None
+            resolved = _MEMORY_TOKEN_CACHE[rt] if (rt and rt in _MEMORY_TOKEN_CACHE) else parsed
+            candidates.append((resolved, f"st.secrets:{sec_key}", None))
 
-    return None, "", None
+    return candidates
+
+
+def save_token_json_payload(raw_data: Union[bytes, str, Dict[str, Any]]) -> Tuple[bool, str]:
+    """Yeni bir `token.json` içeriğini doğrular ve proje kökündeki `token.json` dosyasına yazar."""
+    try:
+        if isinstance(raw_data, bytes):
+            parsed = json.loads(raw_data.decode("utf-8"), strict=False)
+        elif isinstance(raw_data, str):
+            parsed = json.loads(raw_data, strict=False)
+        else:
+            parsed = dict(raw_data)
+        if not isinstance(parsed, dict) or not (
+            parsed.get("refresh_token") or parsed.get("token")
+        ):
+            return False, "Geçersiz token.json: `refresh_token` veya `token` alanı eksik."
+        TOKEN_PATH.write_text(
+            json.dumps(parsed, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        rt = str(parsed.get("refresh_token") or "")
+        if rt:
+            _MEMORY_TOKEN_CACHE[rt] = parsed
+        return True, ""
+    except Exception as exc:
+        return False, f"token.json kaydedilemedi: {exc}"
 
 
 def _resolve_service_account() -> Tuple[Optional[Dict[str, Any]], str]:
@@ -352,8 +381,8 @@ class DriveManager:
             self.error = "Google Drive hedef klasör ID tanımlı değil (ayarlar.json)."
             return
 
-        token_dict, token_source, token_path = _resolve_oauth_token()
-        if token_dict is not None:
+        oauth_errors: List[str] = []
+        for token_dict, token_source, token_path in _iter_oauth_token_candidates():
             try:
                 creds = UserOAuthCredentials.from_authorized_user_info(
                     token_dict, scopes=DRIVE_SCOPES
@@ -375,7 +404,17 @@ class DriveManager:
                 self.error = ""
                 return
             except Exception as exc:
-                self.error = f"OAuth Drive bağlantısı kurulamadı: {exc}"
+                err_str = str(exc)
+                if "invalid_grant" in err_str.lower():
+                    oauth_errors.append(
+                        f"{token_source}: Google OAuth oturumu süresi dolmuş veya iptal edilmiş (invalid_grant). "
+                        "Yeni token.json ile yeniden bağlanın."
+                    )
+                else:
+                    oauth_errors.append(f"{token_source}: {err_str}")
+
+        if oauth_errors:
+            self.error = " | ".join(oauth_errors)
 
         sa_dict, sa_source = _resolve_service_account()
         if sa_dict is not None:

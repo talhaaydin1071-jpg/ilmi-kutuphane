@@ -33,8 +33,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
 GEMINI_MODELS: Tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 )
 
 MAX_SAMPLE_PAGES = 6
@@ -412,33 +413,33 @@ def build_gemini_prompt(filename: str, sample_text: str) -> str:
             "içeriğini doğrudan esas al."
         )
     sample = _prompt_sample_escape(sample_text)
-    return f"""Sen klasik İslamî el yazmaları ve matbu Arapça kitaplar konusunda uzman bir kütüphaneci, İSAM/DİA transkripsiyon editörüsün.
+    return f"""Sen klasik İslamî el yazmaları ve matbu Arapça kitaplar konusunda uzman bir kütüphanecisin.
 
 Görevin: Aşağıdaki OCR metninden (ve yalnızca anlamlıysa dosya adından) kitabın resmî künyesini çıkarıp SADECE geçerli bir JSON nesnesi döndürmek.
 
 {filename_block}
 
 KESİN KURALLAR:
-1. Yalnızca verilen dosya adına ve OCR metnine dayan. Uydurma yapma; metinde açıkça bulunmayan bilgiyi boş string "" olarak bırak.
-2. "kitap_adi_arapca": Kapak / iç kapak / ilk sayfada geçen tam Arapça başlık (alt başlık ve şerh ifadesi dahil). Örn. "غاية البيان ونادرة الأقران في فهم معاني الهداية".
-3. "kisa_kitap_adi_arapca": Kitabın yaygın kısa Arapça adı. Örn. "غاية البيان". Tam başlıktaki "ونادرة..." gibi uzun kuyrukları at.
-4. "kitap_adi_turkce_latin": İSAM/DİA ilmî transkripsiyon kurallarına uygun Latin harfli başlık. UYDURMA ÇEVİRİ YASAK; Arapça başlığın ilmî transliterasyonunu yaz. Örn. "غاية البيان ونادرة الأقران في فهم معاني الهداية" → "Gâyetü'l-Beyân ve Nâdiretu'l-Akrân fî Fehmi Meânî'l-Hidâye"; kısa/yaygın adı tercih et: "Gâyetü'l-Beyân Şerhu'l-Hidâye". Şapkalı harfleri (â, î, û) ve kesme işaretlerini doğru kullan.
-5. "muellif_arapca": Müellifin tam Arapça adı, lakabı ve nisbesi. Örn. "قوام الدين أمير كاتب الإتقاني الحنفي".
-6. "muellif_latin": Müellifin İSAM/DİA transkripsiyonlu adı. Örn. "Kıvâmüddîn Emîr Kâtib el-İtkânî".
-7. "vefat_hicri" ve "vefat_miladi": Sadece rakam (örn. "758", "1357"). Bilinmiyorsa "".
-8. "cilt_no": İç kapakta "المجلد السابع عشر" gibi açık bir cilt ifadesi varsa onu rakama çevir (17). Yoksa dosya adı anlamlıysa oradaki cilt bilgisini kullan (örn. "Cilt_17" → 17). O da yoksa "1".
-9. "onerilen_dosya_adi": Şu kalıba tam uy: "{{cilt_no_2haneli}}_{{kisa_kitap_adi_arapca}}_{{kitap_adi_turkce_latin}}_Cilt_{{cilt_no_2haneli}}.md". Boşluk yerine "_" kullan; Windows/macOS yasaklı karakterlerini (< > : " / \\ | ? *) kullanma; Arapça kısa adı koru; Latin addaki kesme işaretlerini kaldır.
-10. OCR metni kapak değil de doğrudan fıkıh metniyse ilk bâb başlığından, metindeki atıflardan ve varsa iç kapak bilgisinden kitabı tespit etmeye çalış; emin değilsen alanı boş bırak.
-11. Kapak sayfasında OCR kaynaklı harf bozulmaları olabilir (örneğin 'شرح الهداية' yerine 'شرح الهلالات' veya 'غاية البيان' yerine 'غاية النبيين' yazmış olabilir). İlk sayfalardaki müellif adından, vefat tarihinden, bab başlıklarından ve iktibas edilen kaynaklardan kitabın GERÇEK klasik İslam hukuku/fıkıh adını tespit et ve resmi künyesini JSON olarak döndür.
+1. Tüm künye alanlarını (kitap adı, müellif, cilt) ve dosya adını yalnızca orijinal Arapça olarak döndür; Türkçe çeviri veya Latin harfli transkripsiyon yazma.
+2. Yalnızca verilen dosya adına ve OCR metnine dayan. Uydurma yapma; metinde açıkça bulunmayan bilgiyi boş string "" olarak bırak.
+3. "kitap_adi_arapca": Kapak / iç kapak / ilk sayfada geçen tam Arapça başlık (alt başlık ve şerh ifadesi dahil). Örn. "غاية البيان ونادرة الأقران في فهم معاني الهداية".
+4. "kisa_kitap_adi_arapca": Kitabın yaygın kısa Arapça adı. Örn. "غاية البيان" veya "الفتاوى الكبرى".
+5. "kitap_adi_turkce_latin": Her zaman boş string "" bırak (Türkçe veya Latin harfli ad yazma).
+6. "muellif_arapca": Müellifin tam Arapça adı, lakabı ve nisbesi. Örn. "قوام الدين أمير كاتب الإتقاني الحنفي".
+7. "muellif_latin": Her zaman boş string "" bırak (Türkçe veya Latin harfli ad yazma).
+8. "vefat_hicri" ve "vefat_miladi": Sadece rakam (örn. "758", "1357"). Bilinmiyorsa "".
+9. "cilt_no": İç kapakta "المجلد السابع عشر" gibi açık bir cilt ifadesi varsa onu rakama çevir (17). Yoksa dosya adı anlamlıysa oradaki cilt bilgisini kullan. O da yoksa "1".
+10. "onerilen_dosya_adi": Kesinlikle Türkçe veya Latin harfli kitap adı KULLANMA. Yalnızca temiz Arapça kısa kitap adı ve cilt bilgisiyle şu kalıba tam uy: "{{cilt_no_2haneli}}_{{kisa_kitap_adi_arapca}}_ج{{cilt_no}}.md" (örnek: "01_الفتاوى_الكبرى_ج1.md"). Boşluk yerine "_" kullan; yasaklı karakterleri (< > : " / \\ | ? *) kullanma.
+11. Kapak sayfasında OCR kaynaklı harf bozulmaları olabilir (örneğin 'شرح الهداية' yerine 'شرح الهلالات' veya 'غاية البيان' yerine 'غاية النبيين' yazmış olabilir). İlk sayfalardaki müellif adından, vefat tarihinden, bab başlıklarından ve iktibas edilen kaynaklardan kitabın GERÇEK klasik Arapça adını tespit et.
 12. Yalnızca JSON döndür. Açıklama, giriş cümlesi veya ```markdown çiti ekleme.
 
 JSON ŞEMASI:
 {{
   "kitap_adi_arapca": "...",
   "kisa_kitap_adi_arapca": "...",
-  "kitap_adi_turkce_latin": "...",
+  "kitap_adi_turkce_latin": "",
   "muellif_arapca": "...",
-  "muellif_latin": "...",
+  "muellif_latin": "",
   "vefat_hicri": "...",
   "vefat_miladi": "...",
   "cilt_no": "...",
@@ -709,18 +710,24 @@ def sanitize_filename(name: str) -> str:
 
 
 def build_recommended_filename(metadata: Dict[str, Any]) -> str:
-    """Künyeden standart dosya adını üretir:
-    ``{cilt_no_2haneli}_{kisa_kitap_adi_arapca}_{kitap_adi_turkce_latin}_Cilt_{cilt_no_2haneli}.md``
+    """Künyeden yalnızca temiz Arapça kitap adı ve cilt bilgisiyle dosya adı üretir:
+    ``{cilt_no_2haneli}_{kisa_kitap_adi_arapca}_ج{cilt_no}.md``.
+    Arapça başlık yoksa Türkçe/Latin uydurma ifade eklemez; orijinal dosya adını temizleyip kullanır.
     """
     cilt = _to_int(metadata.get("cilt_no")) or 1
-    short_ar = _sanitize_component(
-        str(metadata.get("kisa_kitap_adi_arapca") or "Kitap"), max_len=42
-    ) or "Kitap"
-    latin = _sanitize_component(
-        str(metadata.get("kitap_adi_turkce_latin") or "Eser"), max_len=78
-    ) or "Eser"
-    stem = f"{cilt:02d}_{short_ar}_{latin}_Cilt_{cilt:02d}"
-    return sanitize_filename(stem + ".md")
+    raw_ar = str(
+        metadata.get("kisa_kitap_adi_arapca")
+        or metadata.get("kitap_adi_arapca")
+        or ""
+    ).strip()
+    short_ar = _sanitize_component(raw_ar, max_len=70)
+    if short_ar and _ARABIC_LETTER_RE.search(short_ar):
+        stem = f"{cilt:02d}_{short_ar}_ج{cilt}"
+        return sanitize_filename(stem + ".md")
+
+    source_stem = Path(str(metadata.get("kaynak_dosya") or "")).stem.strip()
+    clean_source = _sanitize_component(source_stem, max_len=120)
+    return sanitize_filename((clean_source or "document") + ".md")
 
 
 def _is_valid_recommended_name(name: str, cilt: int) -> bool:
@@ -729,9 +736,11 @@ def _is_valid_recommended_name(name: str, cilt: int) -> bool:
         return False
     if _FORBIDDEN_FILENAME_CHARS_RE.search(candidate):
         return False
-    if not candidate.startswith(f"{cilt:02d}_"):
+    stem = candidate[:-3]
+    # Türkçe veya Latin harf içeren önerileri reddet (yalnızca Arapça + rakam + ayraç)
+    if re.search(r"[A-Za-zçğıöşüÇĞİÖŞÜâîûÂÎÛ]", stem):
         return False
-    if not re.search(rf"_Cilt_{cilt:02d}\.md$", candidate, flags=re.IGNORECASE):
+    if not _ARABIC_LETTER_RE.search(stem):
         return False
     return len(candidate) <= 180
 
@@ -761,22 +770,16 @@ def normalize_metadata(
     if not short_ar:
         short_ar = _short_arabic_title(title_ar)
 
-    latin_title = _clean_text(data.get("kitap_adi_turkce_latin"))
-    if not latin_title:
-        stem = Path(str(filename or "")).stem.replace("_", " ").replace("-", " ").strip()
-        latin_title = stem if is_meaningful_filename(filename) and not _ARABIC_LETTER_RE.search(stem) else ""
-
     muellif_ar = _clean_arabic(data.get("muellif_arapca"))
-    muellif_latin = _clean_text(data.get("muellif_latin"))
     vefat_hicri = _extract_death_year(data.get("vefat_hicri"))
     vefat_miladi = _extract_death_year(data.get("vefat_miladi"))
 
     metadata: Dict[str, Any] = {
         "kitap_adi_arapca": title_ar,
         "kisa_kitap_adi_arapca": short_ar,
-        "kitap_adi_turkce_latin": latin_title,
+        "kitap_adi_turkce_latin": "",
         "muellif_arapca": muellif_ar,
-        "muellif_latin": muellif_latin,
+        "muellif_latin": "",
         "vefat_hicri": vefat_hicri,
         "vefat_miladi": vefat_miladi,
         "cilt_no": str(cilt),
@@ -799,30 +802,18 @@ def fallback_metadata(
     sample_text: str = "",
     reason: str = "",
 ) -> Dict[str, Any]:
-    """Gemini yoksa / hata verirse dosya adı ve metinden güvenli yerel künye üretir."""
+    """Gemini yoksa / hata verirse Türkçe ifade eklemeden orijinal dosya adını temizleyip kullanır."""
     stem = Path(str(filename or "")).stem.strip()
     meaningful = is_meaningful_filename(filename)
     has_arabic_stem = bool(_ARABIC_LETTER_RE.search(stem))
 
     title_ar = ""
-    latin_title = ""
     if meaningful and has_arabic_stem:
         title_ar = _clean_text(stem)
-    elif meaningful:
-        latin_title = _clean_text(stem.replace("_", " ").replace("-", " "))
-
     if not title_ar:
         heading = _first_arabic_heading(sample_text)
         if heading:
             title_ar = heading
-
-    if not latin_title:
-        if title_ar:
-            latin_title = "Arapça eser"
-        elif meaningful:
-            latin_title = _clean_text(stem.replace("_", " ").replace("-", " ")) or "Bilinmeyen eser"
-        else:
-            latin_title = "Bilinmeyen eser"
 
     cilt = (
         extract_volume_from_text(sample_text)
@@ -830,10 +821,13 @@ def fallback_metadata(
         or 1
     )
 
+    clean_orig_stem = _sanitize_component(stem, max_len=140)
+    fallback_filename = sanitize_filename((clean_orig_stem or "document") + ".md")
+
     metadata: Dict[str, Any] = {
         "kitap_adi_arapca": title_ar,
         "kisa_kitap_adi_arapca": _short_arabic_title(title_ar),
-        "kitap_adi_turkce_latin": latin_title,
+        "kitap_adi_turkce_latin": "",
         "muellif_arapca": "",
         "muellif_latin": "",
         "vefat_hicri": "",
@@ -843,8 +837,8 @@ def fallback_metadata(
         "metadata_source": "fallback",
         "gemini_model": "",
         "gemini_error": reason,
+        "onerilen_dosya_adi": fallback_filename,
     }
-    metadata["onerilen_dosya_adi"] = build_recommended_filename(metadata)
     return metadata
 
 

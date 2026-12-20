@@ -23,10 +23,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import streamlit as st
 
 from modules.drive_manager import (
+    CLIENT_SECRET_PATH,
     DriveDuplicateResult,
     DriveManager,
     compute_pdf_hashes,
     load_settings_json,
+    save_token_json_payload,
 )
 from modules.gemini_namer import OUTPUT_DIR, generate_and_finalize
 from modules.smart_converter import (
@@ -880,18 +882,25 @@ def resolve_gemini_key() -> Tuple[str, str]:
     override = str(st.session_state.get("gemini_api_key_override", "") or "").strip()
     if override:
         return override, "oturum"
-    for env_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS"):
+    for env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEYS"):
         env_raw = os.getenv(env_key, "").strip()
         if env_raw:
-            return env_raw, "ortam değişkeni"
-    for sec_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_api_key"):
+            return env_raw, f"ortam ({env_key})"
+    for sec_key in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEYS",
+        "gemini_api_key",
+        "google_api_key",
+    ):
         secret_raw = _secret_get(sec_key).strip()
         if secret_raw:
-            return secret_raw, "Streamlit secrets"
+            return secret_raw, f"Streamlit secrets ({sec_key})"
     settings = load_settings_json(SETTINGS_PATH)
-    raw = str(settings.get("gemini_api_key") or "").strip()
-    if raw:
-        return raw, "ayarlar.json"
+    for field in ("gemini_api_key", "google_api_key"):
+        raw = str(settings.get(field) or "").strip()
+        if raw:
+            return raw, f"ayarlar.json ({field})"
     return "", ""
 
 
@@ -1356,6 +1365,61 @@ def render_sidebar(
                 f"<strong>Google Drive Bağlı Değil</strong><br>{_esc(drive_mgr.error)}"
                 "</div>"
             )
+            if st.button(
+                "Drive Bağlantısını Yenile",
+                key="sb_retry_drive_btn",
+                icon=":material/refresh:",
+                width="stretch",
+            ):
+                _get_cached_drive_manager.clear()
+                st.session_state.pop("drive_precheck_cache", None)
+                st.rerun()
+
+            if CLIENT_SECRET_PATH.exists():
+                with st.expander("Google Drive Yeniden Yetkilendir", expanded=False):
+                    if st.button(
+                        "Google İzin Bağlantısı Oluştur",
+                        key="sb_oauth_start_btn",
+                        icon=":material/link:",
+                        width="stretch",
+                    ):
+                        try:
+                            import json as _json
+                            from modules.gdrive_manager import start_background_oauth_listener
+
+                            cfg_json = _json.loads(
+                                CLIENT_SECRET_PATH.read_text(encoding="utf-8")
+                            )
+                            st_info = start_background_oauth_listener(
+                                cfg_json, force_restart=True
+                            )
+                            st.session_state["sb_oauth_url"] = st_info.get("auth_url", "")
+                        except Exception as exc:
+                            st.error(f"OAuth başlatılamadı: {exc}")
+                    oauth_url = str(st.session_state.get("sb_oauth_url") or "")
+                    if oauth_url:
+                        st.link_button(
+                            "Google Hesabıyla Onayla",
+                            url=oauth_url,
+                            icon=":material/open_in_new:",
+                            width="stretch",
+                        )
+                        st.caption(
+                            "Onay verdikten sonra yukarıdaki **Drive Bağlantısını Yenile** butonuna basın."
+                        )
+                    tok_upload = st.file_uploader(
+                        "veya yeni token.json yükle",
+                        type=["json"],
+                        key="sb_token_upload",
+                    )
+                    if tok_upload is not None:
+                        ok_tok, err_tok = save_token_json_payload(tok_upload.getvalue())
+                        if ok_tok:
+                            _get_cached_drive_manager.clear()
+                            st.toast("token.json güncellendi.", icon=":material/check:")
+                            st.rerun()
+                        else:
+                            st.error(err_tok)
 
         gemini_status_txt = (
             f"Aktif ({mask_api_key(gemini_key)} · {gemini_source})"
@@ -2103,24 +2167,16 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
     is_pdf = source_ext == ".pdf"
 
     title_ar = str(meta.get("kitap_adi_arapca") or "").strip()
-    latin_title = str(meta.get("kitap_adi_turkce_latin") or "").strip()
     author_ar = str(meta.get("muellif_arapca") or "").strip()
-    author_latin = str(meta.get("muellif_latin") or "").strip()
     hicri = str(meta.get("vefat_hicri") or "").strip()
     miladi = str(meta.get("vefat_miladi") or "").strip()
     cilt = str(meta.get("cilt_no") or "1").strip() or "1"
 
-    if author_ar and author_latin:
-        author_html = (
-            f'<span class="ik-arabic" dir="rtl" lang="ar">{_esc(author_ar)}</span>'
-            f"<br><span>{_esc(author_latin)}</span>"
-        )
-    elif author_ar:
-        author_html = f'<span class="ik-arabic" dir="rtl" lang="ar">{_esc(author_ar)}</span>'
-    elif author_latin:
-        author_html = _esc(author_latin)
-    else:
-        author_html = "—"
+    author_html = (
+        f'<span class="ik-arabic" dir="rtl" lang="ar">{_esc(author_ar)}</span>'
+        if author_ar
+        else "—"
+    )
 
     if hicri and miladi:
         death = f"{_esc(hicri)} H / {_esc(miladi)} M"
@@ -2136,6 +2192,7 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
     )
 
     source_is_gemini = meta.get("metadata_source") == "gemini"
+    gemini_error = str(meta.get("gemini_error") or "").strip()
     source_pill = (
         '<span class="ik-source-pill">Gemini künyesi</span>'
         if source_is_gemini
@@ -2196,10 +2253,6 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
         <div class="ik-meta-value ik-arabic" dir="rtl" lang="ar">{title_ar_html}</div>
       </div>
       <div class="ik-meta-item ik-meta-span-2">
-        <div class="ik-meta-label">Latin kitap adı</div>
-        <div class="ik-meta-value">{_esc(latin_title) if latin_title else "—"}</div>
-      </div>
-      <div class="ik-meta-item ik-meta-span-2">
         <div class="ik-meta-label">Müellif</div>
         <div class="ik-meta-value">{author_html}</div>
       </div>
@@ -2231,6 +2284,11 @@ def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) 
 
     with st.container(key=f"result_card_{idx}"):
         st.html(card_html)
+        if not source_is_gemini and gemini_error:
+            st.warning(
+                f"**Gemini künye hatası (yerel yedek kullanıldı):** {gemini_error}",
+                icon=":material/warning:",
+            )
 
         # PDF dışındaki dosyalar için yerel indirmenin hemen yanına seçenekli "☁️ Google Drive'a Kaydet" butonu koy
         show_optional_drive_btn = (not is_pdf) and (not drive_info.get("uploaded"))
