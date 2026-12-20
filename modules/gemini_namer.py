@@ -33,9 +33,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
 GEMINI_MODELS: Tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
 )
 
 MAX_SAMPLE_PAGES = 6
@@ -552,13 +553,14 @@ def _call_gemini_json(
         return None, "", "google-genai SDK types modülü bulunamadı"
 
     errors: List[str] = []
-    # AQ. ile başlayan anahtarlar için önce Vertex Express (`vertexai=True`), ardından AI Studio denenir;
-    # AIza... anahtarları için doğrudan AI Studio istemcisi kullanılır.
-    client_modes: List[Tuple[str, bool]] = (
-        [("Vertex Express", True), ("AI Studio", False)]
-        if key.startswith("AQ.")
-        else [("AI Studio", False)]
-    )
+    # AIza... anahtarları için Vertex Express tamamen atlanır, doğrudan standart AI Studio kullanılır.
+    # AQ. ile başlayan anahtarlar için önce Vertex Express (`vertexai=True`), ardından AI Studio denenir.
+    if key.startswith("AIza"):
+        client_modes: List[Tuple[str, bool]] = [("AI Studio", False)]
+    elif key.startswith("AQ."):
+        client_modes = [("Vertex Express", True), ("AI Studio", False)]
+    else:
+        client_modes = [("AI Studio", False)]
 
     for mode_label, use_vertex in client_modes:
         try:

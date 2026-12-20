@@ -1451,6 +1451,31 @@ def render_sidebar(
                 st.toast("Ortak Gemini anahtarına dönüldü.", icon=":material/check:")
             st.rerun()
 
+        if st.button(
+            "Gemini Bağlantısını Test Et",
+            key="sb_test_gemini_btn",
+            icon=":material/bolt:",
+            width="stretch",
+        ):
+            from modules.gemini_namer import generate_book_metadata
+
+            active_gem_key = gemini_input.strip() or gemini_key
+            if not active_gem_key:
+                st.warning("Test için önce bir Gemini API anahtarı girin.")
+            else:
+                with st.spinner("Gemini künye bağlantısı test ediliyor…"):
+                    test_meta, test_model, test_err = generate_book_metadata(
+                        api_key=active_gem_key,
+                        filename="test.pdf",
+                        sample_text="الفتاوى الكبرى لشيخ الإسلام تقي الدين أحمد بن عبد الحليم ابن تيمية الحراني المتوفى سنة 728 هـ، المجلد الأول",
+                    )
+                if test_meta is not None:
+                    st.success(
+                        f"Bağlı ({test_model}) · Örnek dosya adı: `{test_meta.get('onerilen_dosya_adi', '')}`"
+                    )
+                else:
+                    st.error(f"Gemini testi başarısız: {test_err}")
+
     return {
         "custom_range": custom_range,
         "start_page": start_page,
