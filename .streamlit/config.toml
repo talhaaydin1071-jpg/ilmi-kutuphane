@@ -1,11 +1,24 @@
 [theme]
 base = "light"
-primaryColor = "#1B365D"
-backgroundColor = "#F8F9FA"
+primaryColor = "#047857"
+backgroundColor = "#F8FAFC"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#1E293B"
-font = "sans serif"
+textColor = "#0F172A"
+linkColor = "#047857"
+borderColor = "#E2E8F0"
+codeBackgroundColor = "#F0FDF4"
+codeTextColor = "#065F46"
+font = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+headingFont = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+baseRadius = "12px"
+buttonRadius = "10px"
+metricValueFontSize = "1.45rem"
+metricValueFontWeight = 700
+paddingTop = "1rem"
+paddingBottom = "3rem"
 
 [browser]
 gatherUsageStats = false
 
+[server]
+maxUploadSize = 500

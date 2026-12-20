@@ -1,3553 +1,2573 @@
-"""İlmî Dijital Arşiv ve Dönüştürme Merkezi — Ana Kurumsal Streamlit Uygulaması.
+"""İlmî Kütüphane — Minimalist Akıllı Markdown Dönüştürücü & Google Drive Arşivi.
 
-Mimari Özellikler:
-- Kurumsal renk paleti: Açık parşömen arka plan (`#F8F9FA`), ince kenarlıklı beyaz kartlar (`#FFFFFF`),
-  derin lacivert (`#1B365D`) ve klasik altın/kehribar (`#B48A3E`) vurgu tonları.
-- Arapça ve Urduca başlık/önizleme metinleri için `Amiri` ve `Noto Naskh Arabic` RTL (`dir="rtl"`) tipografisi.
-- Üst kısımda `st.columns([2, 1])` yerleşimiyle:
-  * Solda kurumsal başlık şeridi ve durum rozetleri (`🟢 Drive Bağlı`, `⚡ 0 Kota Yerel Motor`, `📚 Toplam Eser`)
-  * Sağda 4 metrikli + `st.progress` çubuklu **"💳 Aylık Cloud Kredisi & OCR Maliyet Takibi"** kartı (`kullanim_kotasi.json`).
-- Girilen tüm ayarların (`Gemini API Anahtarı`, `Google Drive Ana Klasör ID`, `Aylık Bütçe`) `ayarlar.json`
-  dosyasına otomatik kaydedilmesi ve `F5` / yeniden başlatmada `token.json` ile birlikte otomatik yüklenmesi.
-- Her eserin parçalanmadan, doğrudan ilgili Hicrî asır klasörü içine tek bir standart Markdown (`Kitap_Adi.md`)
-  dosyası olarak kaydedilmesi.
+Özellikler:
+- EVREN ``dots-ocr`` (ücretsiz uç nokta) + Gemini Akıllı Künye & İsimlendirme.
+- PDF yüklemesinde OCR başlamadan önce çift katmanlı Google Drive mükerrer kontrolü.
+- PDF dönüşümlerinde hedef Google Drive klasörüne otomatik yükleme (`appProperties` parmak izli).
+- PDF dışındaki dosya türlerinde (Görsel, DOCX, EPUB, TXT, MD) seçenekli Drive yükleme.
+- Minimalist ana ekran ve sol yan panelde (`st.sidebar`) düzenli ayar grupları.
 """
 
 from __future__ import annotations
 
-import hmac
-import html
-import importlib
-import json
+import html as html_lib
+import io
 import os
-import sys
 import time
-from collections import Counter
+import zipfile
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
-from dotenv import load_dotenv
 
-# Alt modüller diskte güncellendiğinde Streamlit'in sys.modules önbelleğini otomatik tazele
-_MODULE_ORDER = (
-    "modules.arabic_utils",
-    "modules.gdrive_manager",
-    "modules.storage_manager",
-    "modules.quota_guard",
-    "modules.drive_lookup",
-    "modules.smart_converter",
-    "modules.metadata_verifier",
-    "modules.evren_credit",
-    "modules.llm_formatter",
-    "modules.mukabele_ui",
-    "modules.century_archiver",
-    "modules.archive_maintenance",
+from modules.drive_manager import (
+    DriveDuplicateResult,
+    DriveManager,
+    compute_pdf_hashes,
+    load_settings_json,
 )
-_MTIME_CACHE: Dict[str, int] = getattr(sys, "_ilmi_kutuphane_mtimes", {})
-for _mod_name in _MODULE_ORDER:
-    _mod = sys.modules.get(_mod_name)
-    _mod_file = getattr(_mod, "__file__", None) if _mod is not None else None
-    if _mod is not None and _mod_file and os.path.exists(_mod_file):
-        _cur_mtime = os.stat(_mod_file).st_mtime_ns
-        _prev_mtime = _MTIME_CACHE.get(_mod_name)
-        if _prev_mtime is not None and _cur_mtime != _prev_mtime:
-            importlib.reload(_mod)
-        _MTIME_CACHE[_mod_name] = _cur_mtime
-setattr(sys, "_ilmi_kutuphane_mtimes", _MTIME_CACHE)
-
-from modules.century_archiver import (
-    UNKNOWN_CENTURY_FOLDER,
-    CenturyArchiver,
-    extract_metadata_from_content_regex,
-    run_batch_convert_and_archive,
-)
-from modules.archive_maintenance import DriveArchiveMerger
-from modules.drive_lookup import DriveLookup
-from modules.llm_formatter import (
-    build_bilingual_title_prefix,
-    default_arabic_volume_name,
-)
-from modules.mukabele_ui import render_mukabele_screen
-from modules.evren_credit import EvrenCreditTracker
-from modules.metadata_verifier import verify_book_metadata_with_ai
-from modules.quota_guard import DEFAULT_MONTHLY_BUDGET_USD, QuotaGuard
+from modules.gemini_namer import OUTPUT_DIR, generate_and_finalize
 from modules.smart_converter import (
-    BASEER_DEFAULT_MODEL,
-    BASEER_DEFAULT_WORKERS,
-    CLOUD_TURBO_OCR_MODEL,
-    CLOUD_TURBO_DESCRIPTION,
-    EVREN_DEFAULT_MODEL,
-    EVREN_DEFAULT_WORKERS,
-    EVREN_OCR_MODELS,
-    GEMINI_FAST_OCR_MODEL,
-    GEMINI_OCR_MODEL,
-    GEMINI_OCR_MODELS,
-    SmartConverter,
-    analyze_pdf,
-    detect_word_format,
+    ConversionResult,
+    DEFAULT_DPI,
+    DEFAULT_JPEG_QUALITY,
+    DEFAULT_WORKERS,
+    EvrenAuthError,
+    EvrenError,
+    EvrenOCRConverter,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    build_notebooklm_package,
+    build_notebooklm_zip_name,
+    clear_file_cache,
+    compute_file_hash,
+    convert_local_document,
+    format_bytes,
+    get_cached_page_count,
+    get_page_count,
+    init_ocr_cache,
+    is_supported_file,
     mask_api_key,
-    natural_sort_key,
-    parse_api_key_list,
-    test_baseer_connection,
-)
-from modules.storage_manager import (
-    DEFAULT_CLIENT_SECRET_FILE,
-    DEFAULT_LOCAL_ROOT,
-    DEFAULT_OAUTH_TOKEN_FILE,
-    DEFAULT_SETTINGS_FILE,
-    DRIVE_SYNC_LEDGER_FILENAME,
-    SYSTEM_FOLDER_NAME,
-    StorageManager,
-    build_oauth_manual_authorization_url,
-    exchange_oauth_code_for_token,
-    extract_drive_folder_id,
-    get_background_oauth_listener_state,
-    load_persistent_settings,
-    load_storage_manager_from_env,
-    resolve_app_password,
-    resolve_cloud_oauth_token,
-    save_oauth_token_file,
-    save_persistent_settings,
-    start_background_oauth_listener,
-    validate_oauth_client_config,
+    parse_api_keys,
 )
 
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent
+SETTINGS_PATH = PROJECT_ROOT / "ayarlar.json"
 
-SUPPORTED_UPLOAD_TYPES = ["pdf", "docx", "doc", "epub", "htm", "html", "txt", "zip"]
-CATALOG_PAGE_SIZE = 18
+UPLOAD_TYPES = [
+    "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
+    "docx", "epub", "txt", "htm", "html", "md",
+]
 
 st.set_page_config(
-    page_title="İlmî Dijital Arşiv ve Dönüştürme Merkezi",
-    page_icon="🏛️",
+    page_title="İlmî Kütüphane · Akıllı Markdown Dönüştürücü",
+    page_icon="📚",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
-# _APP_AUTH_GATE_START_
-def _init_gate_and_ocr_tier():
-    import hmac, os as _os, streamlit as _st
-    expected = str(_st.secrets.get("APP_PASSWORD", "")).strip()
-    if expected and not _st.session_state.get("_app_authed"):
-        _st.markdown("### 🔒 İlmi Kütüphane Giriş")
-        pwd = _st.text_input("Site Giriş Şifresi", type="password", placeholder="Şifreyi yazıp Enter'a basın...")
-        if pwd:
-            if hmac.compare_digest(pwd.strip(), expected):
-                _st.session_state["_app_authed"] = True
-                _st.rerun()
-            else:
-                _st.error("Hatalı şifre!")
-        _st.stop()
 
-    with _st.sidebar:
-        _st.markdown("### ⚙️ Cloud OCR Modeli")
-        tier = _st.radio(
-            "Dönüştürme Kalitesi / Hız",
-            options=[
-                "⚡ Gemini 4 Neon — Hızlı & Ekonomik (Standart matbu eserler)",
-                "💎 Pro Model — En Üst Kalite (Zor/silik metinler için uygun, yoksa gereksiz)"
-            ],
-            index=0,
-            key="_cloud_ocr_tier_choice",
-            help="Normal kitaplarda Neon fazlasıyla yeterlidir ve çok hızlıdır. Pro modeli yalnızca silik baskı, el yazması veya iç içe haşiyeli çok zor metinlerde seçin; aksi halde gereksiz kredi harcar."
-        )
-        selected_code = "pro" if "Pro Model" in tier else "neon"
-        _st.session_state["CLOUD_OCR_TIER"] = selected_code
-        _os.environ["CLOUD_OCR_TIER"] = selected_code
-        if selected_code == "pro":
-            _st.caption("⚠️ Pro seçili: Yalnızca zor/silik metinler için önerilir, normal baskıda gereksiz maliyet oluşturur.")
+# ─────────────────────────────────────────────────────────────────────────────
+# GÖRSEL TASARIM (MİNİMALİST EMERALD SaaS — MATERIAL SYMBOLS İKONLARI KORUNUR)
+# ─────────────────────────────────────────────────────────────────────────────
+
+APP_CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Scheherazade+New:wght@400;700&display=swap');
+
+:root {
+  --emerald-950: #022C22;
+  --emerald-900: #064E3B;
+  --emerald-800: #065F46;
+  --emerald-700: #047857;
+  --emerald-500: #10B981;
+  --emerald-50: #ECFDF5;
+  --amber-600: #D97706;
+  --amber-50: #FFFBEB;
+  --bg: #F8FAFC;
+  --card: #FFFFFF;
+  --border: #E2E8F0;
+  --text: #0F172A;
+  --muted: #64748B;
+  --shadow: 0 10px 25px -5px rgba(4, 120, 87, .08);
+}
+
+.stApp {
+  background:
+    radial-gradient(1100px 340px at 15% -10%, rgba(16, 185, 129, .09), transparent 60%),
+    radial-gradient(820px 280px at 100% 0%, rgba(217, 119, 6, .06), transparent 55%),
+    var(--bg);
+  color: var(--text);
+}
+
+/* Yalnızca gereksiz alt bilgiyi gizle; üst başlık ve sidebar açma/kapama ok butonuna ASLA dokunma */
+[data-testid="stHeader"] {
+  background: transparent !important;
+}
+#MainMenu,
+footer {
+  visibility: hidden;
+}
+
+.block-container {
+  max-width: 980px;
+  padding-top: 1.5rem;
+  padding-left: 1.25rem;
+  padding-right: 1.25rem;
+}
+
+/* Minimalist Yeşil Hero */
+.ik-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px;
+  padding: 1.85rem 2.1rem;
+  background: linear-gradient(135deg, #022C22 0%, #064E3B 55%, #047857 100%);
+  color: #fff;
+  box-shadow: 0 18px 40px -22px rgba(2, 44, 34, .62);
+  margin-bottom: 1.35rem;
+}
+.ik-hero::before {
+  content: "";
+  position: absolute;
+  top: -50%;
+  right: -8%;
+  width: 380px;
+  height: 380px;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(16, 185, 129, .34), transparent 65%);
+}
+.ik-hero-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 1.15rem;
+}
+.ik-hero-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, .13);
+  border: 1px solid rgba(255, 255, 255, .2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.ik-hero h1 {
+  font-size: clamp(1.45rem, 2.6vw, 2rem);
+  line-height: 1.18;
+  font-weight: 800;
+  letter-spacing: -.025em;
+  margin: 0 0 .35rem;
+  color: #fff;
+}
+.ik-hero p {
+  font-size: .96rem;
+  line-height: 1.55;
+  color: #D1FAE5;
+  margin: 0;
+}
+
+/* Kişisel EVREN API Bağlantı Kartı */
+.st-key-evren_connect_card {
+  background: linear-gradient(135deg, #ECFDF5 0%, #FFFFFF 100%);
+  border: 1.5px solid #6EE7B7;
+  border-radius: 20px;
+  padding: 1.05rem 1.25rem 1.15rem;
+  box-shadow: 0 12px 26px -14px rgba(4, 120, 87, .22);
+  margin-bottom: 1.1rem;
+}
+.ik-evren-connect-head {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  margin-bottom: .75rem;
+}
+.ik-evren-connect-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: #047857;
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.ik-evren-connect-title {
+  font-size: .98rem;
+  font-weight: 800;
+  color: var(--emerald-950);
+  line-height: 1.25;
+}
+.ik-evren-connect-sub {
+  font-size: .8rem;
+  color: var(--emerald-800);
+  margin-top: .15rem;
+}
+
+/* Ferah Yükleme Kutusu */
+.st-key-upload_card {
+  background: var(--card);
+  border: 1.5px dashed var(--emerald-500);
+  border-radius: 22px;
+  padding: 1.25rem 1.35rem 1.3rem;
+  box-shadow: var(--shadow);
+  margin-bottom: 1.1rem;
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.st-key-upload_card:hover {
+  border-color: var(--emerald-700);
+  box-shadow: 0 14px 32px -8px rgba(4, 120, 87, .15);
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"] {
+  background: linear-gradient(180deg, rgba(236, 253, 245, .92), rgba(248, 250, 252, .88));
+  border: 1.5px dashed #34D399;
+  border-radius: 16px;
+  padding: 1.6rem 1.1rem;
+  min-height: 155px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: .55rem;
+  transition: border-color .2s ease, background .2s ease;
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"]:hover {
+  border-color: var(--emerald-700);
+  background: linear-gradient(180deg, #ECFDF5, #F0FDF4);
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzoneInstructions"] {
+  display: none;
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"]::before {
+  content: "Belgelerinizi buraya sürükleyip bırakın veya seçin";
+  font-size: 1.04rem;
+  font-weight: 700;
+  color: var(--emerald-800);
+  text-align: center;
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"]::after {
+  content: "PDF, PNG, JPG, WEBP, TIFF, DOCX, EPUB, TXT, MD · Çoklu dosya desteklenir";
+  font-size: .8rem;
+  color: var(--muted);
+  text-align: center;
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"] button {
+  border-radius: 999px !important;
+  background: var(--emerald-700) !important;
+  color: #fff !important;
+  border: none !important;
+  font-weight: 700 !important;
+  padding: .5rem 1.2rem !important;
+  box-shadow: 0 8px 16px -8px rgba(4, 120, 87, .55) !important;
+}
+.st-key-upload_card [data-testid="stFileUploaderDropzone"] button:hover {
+  background: var(--emerald-800) !important;
+}
+
+.ik-file-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  margin: .95rem .15rem .5rem;
+  font-size: .78rem;
+  font-weight: 700;
+  color: var(--emerald-800);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.ik-file-list-head span {
+  color: var(--muted);
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.ik-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.ik-file-row {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  padding: .68rem .85rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #F8FAFC;
+}
+.ik-file-type {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--emerald-50);
+  color: var(--emerald-800);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: .67rem;
+  font-weight: 800;
+  letter-spacing: .03em;
+  border: 1px solid #A7F3D0;
+}
+.ik-file-meta {
+  min-width: 0;
+  flex: 1;
+}
+.ik-file-name {
+  font-weight: 700;
+  font-size: .9rem;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ik-file-sub {
+  font-size: .77rem;
+  color: var(--muted);
+  margin-top: 1px;
+}
+.ik-file-pill {
+  flex: 0 0 auto;
+  font-size: .7rem;
+  font-weight: 800;
+  padding: .28rem .58rem;
+  border-radius: 999px;
+  background: var(--emerald-50);
+  color: var(--emerald-800);
+  border: 1px solid #A7F3D0;
+}
+.ik-file-pill-local {
+  background: #F1F5F9;
+  color: #475569;
+  border-color: var(--border);
+}
+.ik-file-pill-drive {
+  background: #D1FAE5;
+  color: #065F46;
+  border-color: #6EE7B7;
+}
+
+/* Google Drive Zümrüt Mükerrer Bilgi Kartı */
+[class*="st-key-drive_dup_card_"] {
+  background: linear-gradient(135deg, #ECFDF5 0%, #F0FDF4 100%);
+  border: 1.5px solid #34D399;
+  border-radius: 20px;
+  padding: 1.15rem 1.25rem 1.2rem;
+  box-shadow: 0 14px 28px -14px rgba(4, 120, 87, .28);
+  margin-bottom: 1rem;
+}
+.ik-dup-head {
+  display: flex;
+  align-items: flex-start;
+  gap: .85rem;
+  margin-bottom: .75rem;
+}
+.ik-dup-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  background: #047857;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  box-shadow: 0 8px 18px -8px rgba(4, 120, 87, .65);
+}
+.ik-dup-title {
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: var(--emerald-950);
+  line-height: 1.3;
+}
+.ik-dup-sub {
+  font-size: .84rem;
+  color: var(--emerald-800);
+  margin-top: .25rem;
+  line-height: 1.45;
+}
+.ik-dup-file-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  flex-wrap: wrap;
+  background: #FFFFFF;
+  border: 1px solid #A7F3D0;
+  border-radius: 12px;
+  padding: .6rem .85rem;
+  margin-bottom: .8rem;
+}
+.ik-dup-file-name {
+  font-weight: 700;
+  font-size: .88rem;
+  color: var(--emerald-950);
+  word-break: break-word;
+}
+.ik-dup-match-tag {
+  font-size: .71rem;
+  font-weight: 800;
+  padding: .22rem .55rem;
+  border-radius: 999px;
+  background: #ECFDF5;
+  color: #047857;
+  border: 1px solid #A7F3D0;
+  white-space: nowrap;
+}
+
+/* Canlı dönüşüm konsolu */
+.st-key-live_console {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 1.15rem 1.25rem 1.25rem;
+  box-shadow: var(--shadow);
+  margin-top: .45rem;
+}
+.ik-console-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  margin-bottom: .7rem;
+}
+.ik-console-title {
+  font-weight: 800;
+  color: var(--emerald-950);
+  font-size: 1rem;
+  letter-spacing: -.01em;
+}
+.ik-console-live {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font-size: .72rem;
+  font-weight: 800;
+  color: var(--emerald-800);
+  background: var(--emerald-50);
+  border: 1px solid #A7F3D0;
+  padding: .25rem .6rem;
+  border-radius: 999px;
+}
+.ik-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--emerald-500);
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, .18);
+}
+.st-key-metric_pages, .st-key-metric_speed, .st-key-metric_eta, .st-key-metric_fixed,
+.st-key-metric_cache {
+  background: #F8FAFC;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: .65rem .7rem;
+  height: 100%;
+}
+.st-key-arabic_preview_box {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: .85rem 1.1rem;
+  max-height: 430px;
+  overflow-y: auto;
+  direction: rtl;
+  text-align: right;
+}
+.st-key-arabic_preview_box p,
+.st-key-arabic_preview_box div,
+.st-key-arabic_preview_box li,
+.st-key-arabic_preview_box h1,
+.st-key-arabic_preview_box h2,
+.st-key-arabic_preview_box h3 {
+  direction: rtl !important;
+  text-align: right !important;
+  font-family: 'Amiri', 'Scheherazade New', 'Noto Naskh Arabic', serif !important;
+  line-height: 2.0 !important;
+  font-size: 1.2rem !important;
+  color: var(--text);
+}
+
+/* Sonuç ekranı */
+.ik-result-banner {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 1.15rem 1.3rem;
+  border-radius: 20px;
+  background: linear-gradient(135deg, #022C22 0%, #064E3B 60%, #047857 100%);
+  color: #fff;
+  box-shadow: 0 18px 40px -22px rgba(2, 44, 34, .65);
+  margin-bottom: 1rem;
+}
+.ik-result-check {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  flex: 0 0 auto;
+  background: rgba(16, 185, 129, .22);
+  border: 1px solid rgba(167, 243, 208, .38);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #A7F3D0;
+}
+.ik-result-banner-title {
+  font-size: 1.2rem;
+  font-weight: 800;
+  letter-spacing: -.02em;
+}
+.ik-result-banner-sub {
+  color: #D1FAE5;
+  font-size: .86rem;
+  margin-top: .15rem;
+}
+.ik-result-banner-sub code {
+  background: rgba(255, 255, 255, .14);
+  color: #fff;
+  padding: .05rem .35rem;
+  border-radius: 6px;
+  font-size: .8rem;
+}
+.ik-result-banner-stats {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.ik-result-stat {
+  background: rgba(255, 255, 255, .10);
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 12px;
+  padding: .42rem .68rem;
+  font-size: .77rem;
+  color: #ECFDF5;
+  font-weight: 600;
+}
+.ik-result-stat strong {
+  color: #fff;
+  font-weight: 800;
+}
+
+[class*="st-key-result_card_"] {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 1.2rem 1.3rem 1.3rem;
+  box-shadow: var(--shadow);
+  margin-bottom: 1.05rem;
+}
+.ik-result-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  flex-wrap: wrap;
+  margin-bottom: .85rem;
+}
+.ik-eyebrow {
+  font-size: .71rem;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--emerald-700);
+  margin-bottom: .3rem;
+}
+.ik-badges-inline {
+  display: flex;
+  gap: .45rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ik-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  font-size: .71rem;
+  font-weight: 800;
+  padding: .26rem .58rem;
+  border-radius: 999px;
+  border: 1px solid #FDE68A;
+  background: var(--amber-50);
+  color: #92400E;
+}
+.ik-source-pill-fallback {
+  background: #F1F5F9;
+  color: #475569;
+  border-color: var(--border);
+}
+.ik-drive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  font-size: .73rem;
+  font-weight: 800;
+  padding: .28rem .65rem;
+  border-radius: 999px;
+  background: #ECFDF5;
+  color: #065F46;
+  border: 1px solid #6EE7B7;
+  text-decoration: none;
+}
+.ik-drive-badge-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  font-size: .73rem;
+  font-weight: 700;
+  padding: .28rem .65rem;
+  border-radius: 999px;
+  background: #047857;
+  color: #FFFFFF !important;
+  text-decoration: none !important;
+}
+.ik-drive-badge-link:hover {
+  background: #065F46;
+}
+.ik-result-source-file {
+  font-size: .77rem;
+  color: var(--muted);
+}
+.ik-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .65rem;
+}
+.ik-meta-item {
+  background: #F8FAFC;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: .7rem .85rem;
+  min-width: 0;
+}
+.ik-meta-span-2 {
+  grid-column: 1 / -1;
+}
+.ik-meta-label {
+  font-size: .71rem;
+  font-weight: 800;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: .25rem;
+}
+.ik-meta-value {
+  font-size: .95rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.55;
+  word-break: break-word;
+}
+.ik-meta-sub {
+  font-size: .8rem;
+  color: var(--muted);
+  margin-top: .3rem;
+}
+.ik-arabic {
+  font-family: 'Amiri', 'Scheherazade New', 'Noto Naskh Arabic', serif !important;
+  direction: rtl;
+  text-align: right;
+  font-size: 1.35rem !important;
+  line-height: 1.9 !important;
+  color: var(--emerald-950);
+}
+.ik-filename {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .82rem;
+  background: var(--emerald-50);
+  border: 1px solid #A7F3D0;
+  color: var(--emerald-800);
+  border-radius: 8px;
+  padding: .3rem .45rem;
+  display: inline-block;
+  direction: ltr;
+  unicode-bidi: plaintext;
+}
+.ik-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .8rem;
+  color: #475569;
+}
+.ik-note-warn {
+  margin-top: .65rem;
+  padding: .55rem .7rem;
+  border-radius: 10px;
+  background: var(--amber-50);
+  border: 1px solid #FDE68A;
+  color: #92400E;
+  font-size: .78rem;
+  line-height: 1.5;
+}
+.ik-result-stats {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  margin-top: .85rem;
+}
+.ik-mini-stat {
+  background: #F8FAFC;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: .38rem .58rem;
+  font-size: .75rem;
+  color: #475569;
+  font-weight: 600;
+}
+.ik-mini-stat strong {
+  color: var(--emerald-800);
+  font-weight: 800;
+}
+
+/* Eylem düğmeleri */
+.st-key-convert_btn button {
+  min-height: 3.15rem;
+  width: 100%;
+  font-size: 1.02rem;
+  font-weight: 800;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #065F46, #047857) !important;
+  color: #fff !important;
+  border: none !important;
+  box-shadow: 0 14px 26px -12px rgba(4, 120, 87, .7);
+}
+.st-key-convert_btn button:hover {
+  background: linear-gradient(135deg, #047857, #065F46) !important;
+  color: #fff !important;
+}
+[class*="st-key-md_download_"] button {
+  min-height: 3.05rem;
+  width: 100%;
+  font-size: .96rem;
+  font-weight: 800;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #065F46, #047857) !important;
+  color: #fff !important;
+  border: none !important;
+  box-shadow: 0 12px 22px -12px rgba(4, 120, 87, .65);
+}
+[class*="st-key-md_download_"] button:hover {
+  background: linear-gradient(135deg, #047857, #065F46) !important;
+  color: #fff !important;
+}
+[class*="st-key-drive_save_"] button {
+  min-height: 3.05rem;
+  width: 100%;
+  font-size: .94rem;
+  font-weight: 800;
+  border-radius: 14px;
+  background: #ECFDF5 !important;
+  color: #065F46 !important;
+  border: 1.5px solid #34D399 !important;
+}
+[class*="st-key-drive_save_"] button:hover {
+  background: #D1FAE5 !important;
+  border-color: #059669 !important;
+}
+[class*="st-key-notebooklm_download_"] button {
+  min-height: 3.05rem;
+  width: 100%;
+  font-size: .88rem;
+  font-weight: 700;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #134E4A, #0F766E) !important;
+  color: #fff !important;
+  border: 1px solid #5EEAD4 !important;
+}
+[class*="st-key-notebooklm_download_"] button:hover {
+  background: linear-gradient(135deg, #0F766E, #115E59) !important;
+  color: #fff !important;
+}
+.st-key-zip_download button {
+  min-height: 2.95rem;
+  width: 100%;
+  font-size: .94rem;
+  font-weight: 800;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #92400E, #B45309) !important;
+  color: #fff !important;
+  border: none !important;
+}
+.st-key-new_conversion button {
+  min-height: 2.95rem;
+  width: 100%;
+  font-weight: 700;
+  border-radius: 14px;
+}
+
+/* Sidebar durum kartı */
+.ik-sb-status {
+  padding: .65rem .78rem;
+  border-radius: 12px;
+  font-size: .8rem;
+  line-height: 1.45;
+  margin-bottom: .6rem;
+}
+.ik-sb-status-ok {
+  background: #ECFDF5;
+  border: 1px solid #A7F3D0;
+  color: #065F46;
+}
+.ik-sb-status-warn {
+  background: #FFFBEB;
+  border: 1px solid #FDE68A;
+  color: #92400E;
+}
+
+@media (max-width: 820px) {
+  .ik-hero { padding: 1.4rem 1.25rem; }
+  .ik-meta-grid { grid-template-columns: 1fr; }
+  .ik-result-banner-stats { margin-left: 0; }
+}
+"""
 
 
-    # _WALLET_AND_LOCAL_DL_SIDEBAR_
-    try:
-        from modules import cloud_wallet as _cw
-        _rem, _spent, _pgs = _cw.get_remaining()
-        _fl = _cw.get_safety_floor()
-        _st.sidebar.markdown("---")
-        _st.sidebar.markdown("### 💳 Google Cloud Bakiye")
-        _st.sidebar.metric("Tahmini Kalan Kredi", f"${_rem:.2f}", delta=f"Fren Sınırı: ${_fl:.2f} | Harcanan: ${_spent:.3f}", delta_color="off")
-        if _rem <= _fl:
-            _st.sidebar.error(f"🛑 Güvenlik şalteri aktif (${_fl:.2f} altı). Cloud OCR kilitlendi.")
-        with _st.sidebar.expander("Bakiyeyi Gerçek Tutarla Eşitle"):
-            _nb = _st.number_input("Güncel Bakiye ($)", min_value=0.0, max_value=1000.0, value=float(round(_rem, 2)), step=0.10, format="%.2f")
-            if _st.button("Bakiyeyi Güncelle", use_container_width=True):
-                _cw.set_exact_remaining(_nb)
-                _st.rerun()
-    except Exception:
-        pass
-
-    try:
-        import io as _io, zipfile as _zf
-        from pathlib import Path as _P
-        _bag = dict(_st.session_state.get("_local_md_downloads", {}))
-        from modules import ocr_checkpoint as _ck
-        _cdir = _P("data/ocr_checkpoints")
-        if _cdir.exists():
-            for _cf in sorted(_cdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:3]:
-                _cmd = _ck.build_partial_markdown(_cf.stem)
-                if _cmd:
-                    _bag[f"kurtarilan_yedek_{_cf.stem[:6]}.md"] = _cmd
-        if _bag:
-            _st.sidebar.markdown("---")
-            _st.sidebar.markdown("### 💾 Bilgisayara Kaydet")
-            _fns = list(_bag.keys())
-            _sfn = _st.sidebar.selectbox("İndirilecek Markdown", options=_fns, index=len(_fns)-1, key="_dl_md_pick")
-            _st.sidebar.download_button(
-                label=f"📥 İndir: {_sfn}",
-                data=_bag[_sfn].encode("utf-8-sig"),
-                file_name=_sfn,
-                mime="text/markdown",
-                use_container_width=True
-            )
-            if len(_fns) > 1:
-                _zb = _io.BytesIO()
-                with _zf.ZipFile(_zb, "w", _zf.ZIP_DEFLATED) as _z:
-                    for _k, _v in _bag.items():
-                        _z.writestr(_k, _v.encode("utf-8-sig"))
-                _st.sidebar.download_button(
-                    label=f"📦 Tümünü ZIP İndir ({len(_fns)} Dosya)",
-                    data=_zb.getvalue(),
-                    file_name="donusen_eserler.zip",
-                    mime="application/zip",
-                    use_container_width=True
-                )
-    except Exception:
-        pass
-
-_init_gate_and_ocr_tier()
-# _APP_AUTH_GATE_END_
-
-
-def _inject_institutional_css() -> None:
-    """Kurumsal renk paleti (#F8F9FA, #FFFFFF, #1B365D, #B48A3E) ve Amiri / Noto Naskh Arabic RTL tipografisi."""
-    st.markdown(
-        """
-        <style>
-        @import url('https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400&family=Inter:wght@400;500;600;700&family=Noto+Naskh+Arabic:wght@400;500;600;700&display=swap');
-
-        :root {
-            --ilmi-bg: #F8F9FA;
-            --ilmi-surface: #FFFFFF;
-            --ilmi-navy: #1B365D;
-            --ilmi-navy-dark: #132744;
-            --ilmi-navy-soft: #EEF2F7;
-            --ilmi-gold: #B48A3E;
-            --ilmi-gold-soft: #FAF5EA;
-            --ilmi-gold-border: #E5D3B0;
-            --ilmi-border: #E2E8F0;
-            --ilmi-text: #1E293B;
-            --ilmi-muted: #64748B;
-            --ilmi-green-bg: #ECFDF5;
-            --ilmi-green-fg: #065F46;
-            --ilmi-green-border: #A7F3D0;
-        }
-
-        .stApp {
-            background-color: var(--ilmi-bg) !important;
-            color: var(--ilmi-text);
-            font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
-        }
-        .block-container {
-            padding-top: 0.95rem !important;
-            padding-bottom: 2.2rem !important;
-            max-width: 1460px;
-        }
-        header[data-testid="stHeader"] {
-            background: rgba(248, 249, 250, 0.88) !important;
-            height: 2.1rem;
-        }
-
-        section[data-testid="stSidebar"] {
-            background-color: var(--ilmi-surface) !important;
-            border-right: 1px solid var(--ilmi-border) !important;
-        }
-        section[data-testid="stSidebar"] .block-container {
-            padding-top: 1.05rem !important;
-        }
-
-        /* Arapça ve Urduca RTL Tipografisi */
-        .ilmi-arabic-title {
-            font-family: 'Amiri', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', 'Traditional Arabic', serif !important;
-            font-size: 1.36rem;
-            font-weight: 700;
-            line-height: 1.72;
-            color: var(--ilmi-navy);
-            direction: rtl;
-            text-align: right;
-            margin-bottom: 0.15rem;
-        }
-        .ilmi-rtl-preview {
-            font-family: 'Noto Naskh Arabic', 'Amiri', 'Jameel Noori Nastaleeq', 'Traditional Arabic', serif !important;
-            font-size: 1.08rem;
-            line-height: 1.95;
-            color: #1E293B;
-            direction: rtl;
-            text-align: right;
-            background: #FCFBF9;
-            border: 1px solid #ECE7DF;
-            border-radius: 8px;
-            padding: 1rem 1.2rem;
-        }
-        textarea {
-            font-family: 'Noto Naskh Arabic', 'Amiri', 'Jameel Noori Nastaleeq', 'Segoe UI', sans-serif !important;
-            font-size: 15.5px !important;
-            line-height: 1.85 !important;
-            direction: auto !important;
-            background-color: #FFFFFF !important;
-        }
-
-        /* Üst Kurumsal Başlık Şeridi */
-        .ilmi-header-bar {
-            background: var(--ilmi-surface);
-            border: 1px solid var(--ilmi-border);
-            border-left: 4px solid var(--ilmi-navy);
-            border-bottom: 2px solid var(--ilmi-gold);
-            border-radius: 10px;
-            padding: 0.95rem 1.25rem;
-            height: 100%;
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            gap: 0.65rem;
-            box-shadow: 0 1px 3px rgba(27, 54, 93, 0.05);
-        }
-        .ilmi-brand-wrap {
-            display: flex;
-            align-items: center;
-            gap: 0.8rem;
-        }
-        .ilmi-crest {
-            width: 40px;
-            height: 40px;
-            border-radius: 8px;
-            background: var(--ilmi-navy);
-            color: #F4E5C2;
-            border: 1px solid var(--ilmi-gold);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.18rem;
-            flex-shrink: 0;
-        }
-        .ilmi-header-title {
-            font-size: 1.25rem;
-            font-weight: 700;
-            color: var(--ilmi-navy);
-            letter-spacing: -0.01em;
-            margin: 0;
-            line-height: 1.25;
-        }
-        .ilmi-header-sub {
-            font-size: 0.8rem;
-            color: var(--ilmi-muted);
-            margin-top: 0.14rem;
-        }
-        .ilmi-badges-row {
-            display: flex;
-            align-items: center;
-            gap: 0.45rem;
-            flex-wrap: wrap;
-        }
-
-        /* Kompakt Durum Rozetleri */
-        .ilmi-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.3rem;
-            padding: 0.26rem 0.66rem;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            white-space: nowrap;
-            line-height: 1.2;
-        }
-        .ilmi-badge-green {
-            background: var(--ilmi-green-bg);
-            color: var(--ilmi-green-fg);
-            border: 1px solid var(--ilmi-green-border);
-        }
-        .ilmi-badge-navy {
-            background: var(--ilmi-navy-soft);
-            color: var(--ilmi-navy);
-            border: 1px solid #CBD5E1;
-        }
-        .ilmi-badge-gold {
-            background: var(--ilmi-gold-soft);
-            color: #7C5816;
-            border: 1px solid var(--ilmi-gold-border);
-        }
-        .ilmi-badge-muted {
-            background: #F1F5F9;
-            color: #475569;
-            border: 1px solid #E2E8F0;
-        }
-
-        /* Kurumsal Beyaz Kartlar ve İnce Progress Çubuğu */
-        .ilmi-card {
-            background: var(--ilmi-surface);
-            border: 1px solid var(--ilmi-border);
-            border-radius: 10px;
-            padding: 1.05rem 1.25rem;
-            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-        }
-        div[data-testid="stVerticalBlockBorderWrapper"] {
-            background-color: var(--ilmi-surface) !important;
-            border: 1px solid var(--ilmi-border) !important;
-            border-radius: 10px !important;
-            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03) !important;
-        }
-        div[data-testid="stExpander"] {
-            background-color: var(--ilmi-surface) !important;
-            border: 1px solid var(--ilmi-border) !important;
-            border-radius: 10px !important;
-        }
-        div[data-testid="stProgress"] > div > div {
-            height: 6px !important;
-            border-radius: 999px !important;
-        }
-
-        /* Sol Menü İstatistik Kartları */
-        .ilmi-stat-grid {
-            display: flex;
-            flex-direction: column;
-            gap: 0.52rem;
-            margin-top: 0.48rem;
-        }
-        .ilmi-stat-card {
-            background: var(--ilmi-surface);
-            border: 1px solid var(--ilmi-border);
-            border-left: 3px solid var(--ilmi-gold);
-            border-radius: 8px;
-            padding: 0.58rem 0.8rem;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        .ilmi-stat-label {
-            font-size: 0.76rem;
-            color: var(--ilmi-muted);
-            font-weight: 500;
-        }
-        .ilmi-stat-value {
-            font-size: 0.92rem;
-            font-weight: 700;
-            color: var(--ilmi-navy);
-        }
-
-        /* Sol Menü Bağlantı Özeti */
-        .ilmi-conn-active {
-            background: var(--ilmi-green-bg);
-            border: 1px solid var(--ilmi-green-border);
-            border-left: 3.5px solid #059669;
-            border-radius: 8px;
-            padding: 0.62rem 0.82rem;
-            margin-bottom: 0.55rem;
-        }
-        .ilmi-conn-local {
-            background: var(--ilmi-gold-soft);
-            border: 1px solid var(--ilmi-gold-border);
-            border-left: 3.5px solid var(--ilmi-gold);
-            border-radius: 8px;
-            padding: 0.62rem 0.82rem;
-            margin-bottom: 0.55rem;
-        }
-
-        /* Sekme (Tabs) Tasarımı */
-        button[data-baseweb="tab"] {
-            font-size: 0.93rem !important;
-            font-weight: 600 !important;
-            color: var(--ilmi-muted) !important;
-            padding: 0.58rem 1.15rem !important;
-        }
-        button[data-baseweb="tab"][aria-selected="true"] {
-            color: var(--ilmi-navy) !important;
-            font-weight: 700 !important;
-        }
-        div[data-baseweb="tab-highlight"] {
-            background-color: var(--ilmi-gold) !important;
-            height: 3px !important;
-        }
-
-        /* Ana Sürükle-Bırak Alanı */
-        section[data-testid="stMain"] [data-testid="stFileUploader"] {
-            background: var(--ilmi-surface);
-            border: 1.5px dashed var(--ilmi-gold);
-            border-radius: 12px;
-            padding: 1rem 1.25rem;
-            transition: border-color 0.2s ease, box-shadow 0.2s ease;
-        }
-        section[data-testid="stMain"] [data-testid="stFileUploader"]:hover {
-            border-color: var(--ilmi-navy);
-            box-shadow: 0 3px 12px rgba(27, 54, 93, 0.07);
-        }
-        section[data-testid="stMain"] [data-testid="stFileUploaderDropzone"] {
-            min-height: 118px;
-            background: #FCFBF8 !important;
-            border-radius: 8px !important;
-            padding: 1.05rem !important;
-        }
-        section[data-testid="stMain"] [data-testid="stFileUploader"] label p {
-            font-size: 0.95rem !important;
-            font-weight: 600 !important;
-            color: var(--ilmi-navy) !important;
-        }
-
-        button[kind="primary"],
-        a[data-testid="stBaseLinkButton-primary"] {
-            background-color: var(--ilmi-navy) !important;
-            border: 1px solid var(--ilmi-navy) !important;
-            color: #FFFFFF !important;
-            font-weight: 600 !important;
-            border-radius: 8px !important;
-        }
-        button[kind="primary"]:hover,
-        a[data-testid="stBaseLinkButton-primary"]:hover {
-            background-color: var(--ilmi-navy-dark) !important;
-            border-color: var(--ilmi-gold) !important;
-        }
-
-        .ilmi-pane-header {
-            font-size: 0.85rem;
-            font-weight: 700;
-            color: var(--ilmi-navy);
-            border-bottom: 1px solid var(--ilmi-border);
-            padding-bottom: 0.48rem;
-            margin-bottom: 0.65rem;
-        }
-        .ilmi-catalog-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            gap: 0.75rem;
-            margin-bottom: 0.45rem;
-        }
-        .ilmi-book-tr-title {
-            font-size: 0.98rem;
-            font-weight: 700;
-            color: var(--ilmi-navy);
-            line-height: 1.35;
-        }
-        .ilmi-book-meta {
-            font-size: 0.8rem;
-            color: var(--ilmi-muted);
-            margin-top: 0.2rem;
-            line-height: 1.45;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+def inject_css() -> None:
+    st.html(f"<style>{APP_CSS}</style>")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# YARDIMCI FONKSİYONLAR VE KALICI AYAR YÖNETİMİ (`ayarlar.json`)
+# AYARLAR & KİMLİK DOĞRULAMA ÇÖZÜMLEME (`ayarlar.json` + env + st.secrets)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _ensure_persistent_session_defaults() -> Dict[str, Any]:
-    """Uygulama açıldığında veya F5 yapıldığında yerel `ayarlar.json` değerlerini,
-    bulutta yerel dosya yoksa `st.secrets` (`GEMINI_API_KEY`, `DRIVE_FOLDER_ID`) değerlerini oturuma yükler.
+def _secret_get(name: str) -> str:
+    try:
+        secrets = st.secrets
+        if name in secrets:
+            value = secrets[name]
+            if isinstance(value, (list, tuple)):
+                return ",".join(str(item) for item in value)
+            return str(value)
+    except Exception:
+        return ""
+    return ""
+
+
+def resolve_evren_keys() -> Tuple[List[str], str]:
+    """Kişiye özel EVREN API anahtarını çözer.
+
+    Öncelik:
+    1. Kullanıcının kendi oturumu (`st.session_state["user_evren_api_key"]`)
+    2. Yalnızca yerel bilgisayarda mevcutsa `ayarlar.json` (kullanıcı "Anahtarı Değiştir"
+       demediyse). Streamlit Cloud üzerindeki `st.secrets` içinden EVREN anahtarı
+       ASLA çekilmez; böylece her kullanıcı kendi EVREN kotasını kullanır.
     """
-    persisted = load_persistent_settings(
-        settings_path=DEFAULT_SETTINGS_FILE,
-        default_budget_usd=DEFAULT_MONTHLY_BUDGET_USD,
-    )
-    if not st.session_state.get("cfg_gemini_key") and persisted.get("gemini_api_key"):
-        st.session_state["cfg_gemini_key"] = persisted.get("gemini_api_key", "")
-    elif "cfg_gemini_key" not in st.session_state:
-        st.session_state["cfg_gemini_key"] = ""
+    user_raw = str(st.session_state.get("user_evren_api_key", "") or "").strip()
+    if user_raw:
+        keys = parse_api_keys(user_raw)
+        if keys:
+            return keys, "kişisel oturum"
 
-    if not st.session_state.get("cfg_drive_root_id") and persisted.get("drive_root_folder_id"):
-        st.session_state["cfg_drive_root_id"] = persisted.get("drive_root_folder_id", "")
-    elif "cfg_drive_root_id" not in st.session_state:
-        st.session_state["cfg_drive_root_id"] = ""
-
-    if not st.session_state.get("cfg_evren_keys") and persisted.get("evren_api_keys"):
-        st.session_state["cfg_evren_keys"] = persisted.get("evren_api_keys", "")
-    elif "cfg_evren_keys" not in st.session_state:
-        st.session_state["cfg_evren_keys"] = ""
-
-    if not st.session_state.get("cfg_baseer_url") and persisted.get("baseer_gpu_url"):
-        st.session_state["cfg_baseer_url"] = persisted.get("baseer_gpu_url", "")
-    elif "cfg_baseer_url" not in st.session_state:
-        st.session_state["cfg_baseer_url"] = ""
-
-    if not st.session_state.get("cfg_baseer_model") and persisted.get("baseer_model"):
-        st.session_state["cfg_baseer_model"] = persisted.get("baseer_model", BASEER_DEFAULT_MODEL)
-    elif "cfg_baseer_model" not in st.session_state:
-        st.session_state["cfg_baseer_model"] = BASEER_DEFAULT_MODEL
-
-    if "cfg_monthly_budget" not in st.session_state:
-        st.session_state["cfg_monthly_budget"] = float(
-            persisted.get("aylik_butce_usd", DEFAULT_MONTHLY_BUDGET_USD)
-        )
-    return persisted
+    if not st.session_state.get("evren_manual_disconnect", False) and SETTINGS_PATH.exists():
+        settings = load_settings_json(SETTINGS_PATH)
+        for field in ("evren_api_keys", "evren_api_key"):
+            raw = settings.get(field)
+            if raw:
+                keys = parse_api_keys(raw)
+                if keys:
+                    return keys, "yerel ayarlar.json"
+    return [], ""
 
 
-def _format_iso_short(iso_str: str) -> str:
-    if not iso_str:
-        return "Henüz Yok"
+def resolve_gemini_key() -> Tuple[str, str]:
+    override = str(st.session_state.get("gemini_api_key_override", "") or "").strip()
+    if override:
+        return override, "oturum"
+    for env_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS"):
+        env_raw = os.getenv(env_key, "").strip()
+        if env_raw:
+            return env_raw, "ortam değişkeni"
+    for sec_key in ("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_api_key"):
+        secret_raw = _secret_get(sec_key).strip()
+        if secret_raw:
+            return secret_raw, "Streamlit secrets"
+    settings = load_settings_json(SETTINGS_PATH)
+    raw = str(settings.get("gemini_api_key") or "").strip()
+    if raw:
+        return raw, "ayarlar.json"
+    return "", ""
+
+
+@st.cache_resource(max_entries=4, show_spinner=False)
+def _get_cached_drive_manager(folder_id_override: str = "") -> DriveManager:
+    return DriveManager(folder_id_override=folder_id_override)
+
+
+def get_drive_manager() -> DriveManager:
+    override = str(st.session_state.get("drive_folder_id_override", "") or "").strip()
+    return _get_cached_drive_manager(override)
+
+
+def _sync_pref(widget_key: str, pref_key: str, default: Any) -> None:
+    st.session_state[pref_key] = st.session_state.get(widget_key, default)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# YARDIMCILAR
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _esc(value: Any) -> str:
+    return html_lib.escape(str(value if value is not None else ""))
+
+
+def _format_duration(seconds: float) -> str:
     try:
-        cleaned = iso_str.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(cleaned).astimezone()
-        return dt.strftime("%d.%m.%Y %H:%M")
+        sec = max(0.0, float(seconds or 0.0))
+    except (TypeError, ValueError):
+        return "—"
+    if sec < 60:
+        return f"{sec:.1f} sn".replace(".", ",")
+    total = int(round(sec))
+    minutes, rem = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} dk {rem:02d} sn"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} sa {minutes:02d} dk"
+
+
+def _display_output_path(path_str: str) -> str:
+    if not path_str:
+        return "—"
+    try:
+        resolved = Path(path_str).resolve()
+        return resolved.relative_to(PROJECT_ROOT).as_posix()
     except Exception:
-        return iso_str[:16]
+        return path_str
 
 
-def _get_last_sync_display(storage: StorageManager, index_data: Dict[str, Any]) -> str:
-    ledger_path = storage.local_root / SYSTEM_FOLDER_NAME / DRIVE_SYNC_LEDGER_FILENAME
-    if ledger_path.exists():
-        try:
-            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if ledger.get("updated_at"):
-                return _format_iso_short(str(ledger["updated_at"]))
-        except Exception:
-            pass
-    if index_data.get("guncelleme_tarihi") and index_data.get("kitaplar"):
-        return _format_iso_short(str(index_data["guncelleme_tarihi"]))
-    return "Henüz Yok"
+def _file_type_label(ext: str) -> str:
+    ext = (ext or "").lower()
+    if ext == ".pdf":
+        return "PDF"
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return ext.replace(".", "").upper()[:4] or "IMG"
+    return ext.replace(".", "").upper()[:4] or "DOC"
 
 
-@st.dialog("🧹 Drive Arşivindeki Bölünmüş Müellif & Ciltleri Birleştir", width="large")
-def _render_drive_archive_merge_dialog(storage: StorageManager) -> None:
-    """Tespit edilen mükerrer müellif ve dağınık cilt birleştirmelerini onaylatır."""
-    st.caption(
-        "Bu araç önce yalnızca okuma yapar ve birleştirme planını listeler. "
-        "Onayladığınızda mükerrer müellif klasörleri tek klasörde, dağınık ciltler "
-        "tek kitap klasöründe `01, 02, 03...` sırasıyla birleştirilir; yalnızca "
-        "boş kalan klasörler temizlenir."
-    )
-
-    app_result = st.session_state.get("drive_merge_result")
-    if app_result:
-        applied = app_result.get("applied", {})
-        rebuild = app_result.get("rebuild", {})
-        st.success(
-            f"Birleştirme tamamlandı: {len(applied.get('merged_author_folders', []))} "
-            f"müellif klasörü, {len(applied.get('merged_book_folders', []))} kitap klasörü "
-            f"birleştirildi; {len(applied.get('renamed_files', []))} cilt dosyası "
-            f"standart adlandırıldı."
-        )
-        if rebuild:
-            st.info(
-                f"Arşiv indeksi yeniden oluşturuldu: {rebuild.get('book_count', 0)} kitap, "
-                f"{rebuild.get('volume_count', 0)} cilt."
-            )
-        if applied.get("errors"):
-            with st.expander("⚠️ Uyarılar / Tamamlanamayan İşlemler", expanded=True):
-                for err in applied["errors"][:50]:
-                    st.warning(err)
-        if applied.get("skipped"):
-            with st.expander("ℹ️ Silinmeyen Boş Olmayan Klasörler"):
-                for item in applied["skipped"][:50]:
-                    st.write(item)
-        if st.button("Kapat", type="primary", use_container_width=True):
-            st.session_state.pop("show_drive_merge_dialog", None)
-            st.session_state.pop("drive_merge_result", None)
-            st.session_state.pop("drive_merge_plan", None)
-            st.rerun()
-        return
-
-    scan_error = st.session_state.get("drive_merge_scan_error")
-    if scan_error:
-        st.error(f"Tarama hatası: {scan_error}")
-        if st.button("🔄 Yeniden Tara", use_container_width=True):
-            st.session_state.pop("drive_merge_scan_error", None)
-            st.session_state.pop("drive_merge_plan", None)
-            st.rerun()
-        return
-
-    plan = st.session_state.get("drive_merge_plan")
-    if plan is None:
-        with st.spinner("Arşiv ağacı taranıyor; mükerrer müellif ve ciltler aranıyor..."):
-            try:
-                merger = DriveArchiveMerger(storage)
-                plan = merger.scan()
-                st.session_state["drive_merge_plan"] = plan
-            except Exception as exc:
-                st.session_state["drive_merge_scan_error"] = str(exc)
-                st.rerun()
-                return
-
-    author_groups = plan.get("author_groups", [])
-    book_groups = plan.get("book_groups", [])
-    st.markdown(
-        f"**Tarama özeti:** {plan.get('total_author_folders', 0)} müellif klasörü, "
-        f"{plan.get('total_book_folders', 0)} kitap klasörü, "
-        f"{plan.get('total_files', 0)} cilt dosyası incelendi."
-    )
-
-    if not author_groups:
-        st.info(
-            "Birleştirilecek bölünmüş müellif veya dağınık cilt bulunamadı. "
-            "Arşiv klasör yapısı zaten düzenli görünüyor."
-        )
-        if st.button("Kapat", use_container_width=True):
-            st.session_state.pop("show_drive_merge_dialog", None)
-            st.session_state.pop("drive_merge_plan", None)
-            st.rerun()
-        return
-
-    st.warning(
-        f"{len(author_groups)} müellif grubunda ve {len(book_groups)} kitap grubunda "
-        "birleştirme/düzenleme öneriliyor. Uygulamadan önce listeyi inceleyin."
-    )
-
-    for index, group in enumerate(author_groups, start=1):
-        target = group.get("new_target_name") or group.get("target_name")
-        old_target = group.get("target_name")
-        with st.expander(
-            f"{index}. {group.get('century_name')} → {target}",
-            expanded=index <= 3,
-        ):
-            if old_target != target:
-                st.markdown(f"**Klasör adı standartlaştırılacak:** `{old_target}` → `{target}`")
-            duplicates = group.get("duplicates", [])
-            if duplicates:
-                st.markdown("**Birleştirilecek mükerrer müellif klasörleri:**")
-                for dup in duplicates:
-                    st.write(f"- `{dup.get('name')}`")
-            for book_group in group.get("book_groups", []):
-                st.markdown(
-                    f"**Kitap:** `{book_group.get('target_book_name')}` → "
-                    f"`{book_group.get('new_target_book_name')}`"
-                )
-                folders = book_group.get("folders", [])
-                if len(folders) > 1:
-                    st.write(
-                        "Dağınık kitap klasörleri: "
-                        + ", ".join(f"`{f.get('name')}`" for f in folders)
-                    )
-                st.write(
-                    f"Toplanacak cilt dosyası: **{book_group.get('planned_volume_count', 0)}**"
-                )
-                renumbering = book_group.get("renumbering", [])
-                if renumbering:
-                    with st.expander(
-                        f"↪️ {len(renumbering)} dosya yeniden adlandırılacak",
-                        expanded=False,
-                    ):
-                        for item in renumbering[:25]:
-                            st.write(
-                                f"- `{item.get('old_name')}` → `{item.get('new_name')}`"
-                            )
-                        if len(renumbering) > 25:
-                            st.caption(f"... ve {len(renumbering) - 25} dosya daha.")
-
-    confirmed = st.checkbox(
-        "Tespit edilen birleştirme planını onaylıyorum; boş kalan mükerrer klasörler silinsin.",
-        key="drive_merge_confirm",
-    )
-    col_apply, col_rescan, col_cancel = st.columns([2.0, 1.2, 0.9])
-    with col_apply:
-        if st.button(
-            "✅ Planı Uygula ve Arşivi Birleştir",
-            type="primary",
-            use_container_width=True,
-            disabled=not confirmed,
-        ):
-            with st.spinner("Klasörler birleştiriliyor ve arşiv indeksi yeniden oluşturuluyor..."):
-                try:
-                    merger = DriveArchiveMerger(storage)
-                    applied = merger.apply(plan)
-                    rebuild = merger.rebuild_archive_index()
-                    st.session_state["drive_merge_result"] = {
-                        "applied": applied,
-                        "rebuild": rebuild,
-                    }
-                    st.session_state.pop("drive_merge_plan", None)
-                except Exception as exc:
-                    st.error(f"Birleştirme sırasında hata oluştu: {exc}")
-                    return
-            st.rerun()
-    with col_rescan:
-        if st.button("🔄 Yeniden Tara", use_container_width=True):
-            st.session_state.pop("drive_merge_plan", None)
-            st.session_state.pop("drive_merge_scan_error", None)
-            st.rerun()
-    with col_cancel:
-        if st.button("İptal", use_container_width=True):
-            st.session_state.pop("show_drive_merge_dialog", None)
-            st.session_state.pop("drive_merge_plan", None)
-            st.rerun()
+def _match_reason_label(reason: str) -> str:
+    labels = {
+        "source_sha256": "SHA-256 parmak izi",
+        "source_md5": "MD5 parmak izi",
+        "md5Checksum": "Drive MD5 özeti",
+        "original_pdf_name": "Kaynak PDF adı",
+        "filename_md": "Aynı adlı Markdown",
+        "filename_pdf": "Aynı adlı PDF",
+    }
+    return labels.get(reason, "Drive arşivi")
 
 
-
-def _human_century_label(century_folder: str) -> str:
-    if not century_folder or century_folder == UNKNOWN_CENTURY_FOLDER:
-        return "Asrı Belirsiz"
-    import re as _re
-
-    m = _re.match(r"^\d+_Hicri_(\d+)_Asir\s*\(Miladi_(\d+)_YY\)", century_folder)
-    if m:
-        return f"Hicrî {m.group(1)}. Asır (M. {m.group(2)}. YY)"
-    return century_folder.replace("_", " ")
-
-
-def _describe_uploaded_file_type(filename: str, head_bytes: bytes) -> str:
+def _effective_page_count(
+    filename: str,
+    data: bytes,
+    custom_range: bool,
+    start_page: int,
+    end_page: Optional[int],
+) -> int:
     ext = Path(filename).suffix.lower()
-    if ext in (".doc", ".docx"):
-        fmt = detect_word_format(head_bytes, filename)
-        return {
-            "docx_zip": "Word OpenXML (.docx + Dipnot)",
-            "ole2_doc": "Word İkili (OLE2 .doc)",
-            "rtf_doc": "Word Zengin Metin (RTF .doc)",
-            "word2003_xml": "Word 2003 XML (.doc)",
-            "html_doc": "Şamile HTML (.doc)",
-            "plain_text": "Metin (.doc)",
-        }.get(fmt, f"Word ({ext})")
-    return {
-        ".htm": "Şamile HTML (.htm)",
-        ".html": "Şamile HTML (.html)",
-        ".pdf": "PDF Belgesi (.pdf)",
-        ".epub": "EPUB E-Kitap (.epub)",
-        ".txt": "Düz Metin (.txt)",
-        ".zip": "ZIP Arşivi (.zip)",
-    }.get(ext, ext or "Belge")
+    if ext == ".pdf":
+        total = get_page_count(data, filename)
+        if total <= 0:
+            return 1
+        if custom_range:
+            start = max(1, min(total, int(start_page or 1)))
+            end = total if end_page is None else max(1, min(total, int(end_page)))
+            if end < start:
+                return 1
+            return end - start + 1
+        return total
+    if ext in SUPPORTED_IMAGE_EXTENSIONS:
+        return max(1, get_page_count(data, filename))
+    return 1
 
 
-def _reset_upload_list_state() -> None:
-    st.session_state["uploader_reset_counter"] = (
-        int(st.session_state.get("uploader_reset_counter", 0)) + 1
+def _get_or_compute_pdf_hashes(uploaded: Any, data: bytes) -> Tuple[str, str]:
+    cache = st.session_state.setdefault("pdf_hash_cache", {})
+    key = f"{uploaded.name}:{len(data)}"
+    cached = cache.get(key)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        return cached[0], cached[1]
+    sha256_hex, md5_hex = compute_pdf_hashes(data)
+    cache[key] = (sha256_hex, md5_hex)
+    return sha256_hex, md5_hex
+
+
+def _run_drive_precheck_for_pdf(
+    drive_mgr: DriveManager,
+    filename: str,
+    data: bytes,
+    pdf_sha256: str,
+    pdf_md5: str,
+) -> Dict[str, Any]:
+    """PDF için Drive mükerrer kontrolünü çalıştırır ve oturumda önbellekler."""
+    precheck_cache: Dict[str, Dict[str, Any]] = st.session_state.setdefault(
+        "drive_precheck_cache", {}
     )
-    st.session_state.pop("last_batch_summary", None)
+    cache_key = f"{drive_mgr.folder_id}:{pdf_sha256}"
+    if cache_key in precheck_cache:
+        return precheck_cache[cache_key]
+
+    if not drive_mgr.connected:
+        res_dict = asdict(
+            DriveDuplicateResult(
+                found=False,
+                pdf_sha256=pdf_sha256,
+                pdf_md5=pdf_md5,
+                error=drive_mgr.error,
+            )
+        )
+        return res_dict
+
+    dup = drive_mgr.check_pdf_duplicate(
+        pdf_bytes=data,
+        original_filename=filename,
+        pdf_sha256=pdf_sha256,
+        pdf_md5=pdf_md5,
+    )
+    res_dict = asdict(dup)
+    precheck_cache[cache_key] = res_dict
+    return res_dict
 
 
-def _format_live_table_rows(
-    raw_rows: List[Dict[str, Any]], limit: int = 250
-) -> List[Dict[str, Any]]:
-    sliced = raw_rows[-limit:] if len(raw_rows) > limit else raw_rows
-    formatted: List[Dict[str, Any]] = []
-    for r in reversed(sliced):
-        formatted.append(
+def _get_cached_drive_download(drive_mgr: DriveManager, file_id: str) -> Tuple[Optional[bytes], str]:
+    dl_cache: Dict[str, bytes] = st.session_state.setdefault("drive_dl_cache", {})
+    if file_id in dl_cache:
+        return dl_cache[file_id], ""
+    raw_bytes, err = drive_mgr.download_file_bytes(file_id)
+    if raw_bytes is not None and not err:
+        dl_cache[file_id] = raw_bytes
+    return raw_bytes, err
+
+
+def _convert_local_without_client(
+    file_bytes: bytes,
+    filename: str,
+    progress_cb: Optional[Any] = None,
+) -> ConversionResult:
+    t0 = time.perf_counter()
+    markdown = convert_local_document(file_bytes, filename)
+    elapsed = max(0.001, time.perf_counter() - t0)
+    stats = {
+        "dot_loops_collapsed": 0,
+        "footnote_runs_collapsed": 0,
+        "duplicate_blocks_removed": 0,
+        "salawat_fixes": 0,
+        "split_pages": 0,
+        "cache_hits": 0,
+        "preprocessed_pages": 0,
+        "serlevha_removed": 0,
+        "fihrist_headings": 0,
+    }
+    if progress_cb:
+        progress_cb(
             {
-                "#": r.get("Sıra", ""),
-                "Kitap Adı": r.get("Kitap Adı (Arapça - Türkçe)", "-"),
-                "Müellif": r.get("Müellif", "-"),
-                "Tespit Edilen Asır": _human_century_label(
-                    str(r.get("Asır Klasörü", ""))
-                ),
-                "Markdown Dosyası": r.get("Markdown Dosyası")
-                or r.get("Tam Dosya", "-"),
-                "Durum": r.get("Durum", "-"),
+                "file": filename,
+                "done": 1,
+                "total": 1,
+                "page_number": 1,
+                "elapsed_sec": elapsed,
+                "speed_pages_per_min": 0.0,
+                "eta_sec": 0.0,
+                "fixed_loops": 0,
+                "split_pages": 0,
+                "cache_hits": 0,
+                "preprocessed_pages": 0,
+                "errors": 0,
+                "preview_text": markdown,
+                "preview_page": 1,
+                "status": "local",
             }
         )
-    return formatted
-
-
-def _store_conversion_job(
-    filename: str,
-    file_ext: str,
-    source_bytes: bytes,
-    sha256: str,
-    result: Dict[str, Any],
-    volume_override: Optional[int] = None,
-) -> None:
-    for k in list(st.session_state.keys()):
-        if str(k).startswith("mukabele_editor_"):
-            del st.session_state[k]
-
-    st.session_state.pop("mukabele_selected_idx", None)
-    st.session_state.pop("last_archive_result", None)
-    st.session_state["mukabele_meta_version"] = (
-        int(st.session_state.get("mukabele_meta_version", 0) or 0) + 1
-    )
-
-    st.session_state["active_conversion_job"] = {
-        "filename": filename,
-        "file_ext": file_ext,
-        "source_bytes": source_bytes,
-        "sha256": sha256,
-        "pages": result["pages"],
-        "method": result["method"],
-        "is_cloud_ocr": result["is_cloud_ocr"],
-        "total_cost_usd": result["total_cost_usd"],
-        "dual_ocr": result.get("dual_ocr"),
-        "volume_override": volume_override,
-        "approved": False,
-    }
-
-    raw_html_head = (
-        source_bytes[:6144].decode("utf-8", errors="ignore")
-        if file_ext in (".htm", ".html") and source_bytes
-        else ""
-    )
-    st.session_state["extracted_metadata"] = extract_metadata_from_content_regex(
+    return ConversionResult(
+        markdown=markdown,
+        pages=[{"page_number": 1, "markdown": markdown}],
         filename=filename,
-        pages=result["pages"],
-        volume_override=volume_override,
-        raw_html_head=raw_html_head,
+        total_pages=1,
+        processed_pages=1,
+        elapsed_sec=elapsed,
+        stats=stats,
+        engine="Yerel belge dönüştürücü (OCR yok)",
     )
 
 
-def _first_pages_sample(
-    pages: List[Dict[str, Any]], max_pages: int = 2, max_chars: int = 14000
-) -> str:
-    """Künye doğrulaması için eserin ilk 2 sayfasından temiz bir metin örneği üretir."""
-    chunks: List[str] = []
-    for idx, page in enumerate(pages[:max_pages]):
-        text = str(page.get("markdown") or page.get("text") or "").strip()
-        if not text:
-            continue
-        page_no = page.get("page_number", idx + 1)
-        chunks.append(f"[Sayfa {page_no}]\n{text[:7000]}")
-    return "\n\n---\n\n".join(chunks)[:max_chars]
-
-
-def _verify_metadata_for_pages(
-    filename: str,
-    pages: List[Dict[str, Any]],
-    evren_api_keys: Any,
-    gemini_api_key: Any,
-    base_meta: Optional[Dict[str, Any]] = None,
-    title_hint: str = "",
-) -> Dict[str, Any]:
-    """Yerel regex künyesini AI doğrulamasıyla birleştirir; hata durumunda yerel künyeyi korur."""
-    base = dict(
-        base_meta
-        or extract_metadata_from_content_regex(filename=filename, pages=pages)
-    )
-    title = (
-        (title_hint or "").strip()
-        or str(base.get("kitap_adi_arapca") or "").strip()
-        or str(base.get("kitap_adi_turkce") or "").strip()
-        or Path(filename).stem
-    )
-    result = verify_book_metadata_with_ai(
-        book_title=title,
-        sample_text=_first_pages_sample(pages),
-        evren_api_keys=evren_api_keys,
-        gemini_api_key=gemini_api_key,
-    )
-    merged = dict(base)
-    merged["_ai_verified"] = bool(result.get("ok"))
-    merged["_ai_source"] = str(result.get("source") or "")
-    merged["_ai_error"] = str(result.get("error") or "")
-    if result.get("ok"):
-        if result.get("kitap_adi_ar"):
-            merged["kitap_adi_arapca"] = str(result["kitap_adi_ar"]).strip()
-        if result.get("ana_kitap_adi_ar"):
-            merged["ana_kitap_adi_ar"] = str(result["ana_kitap_adi_ar"]).strip()
-        if result.get("muellif_ar"):
-            merged["muellif"] = str(result["muellif_ar"]).strip()
-        ai_cilt_no = int(result.get("cilt_no", 0) or 0)
-        if ai_cilt_no > 0:
-            merged["cilt_no"] = ai_cilt_no
-            merged["_cilt_no_belirsiz"] = bool(
-                base.get("_cilt_no_belirsiz") and ai_cilt_no <= 1
-            )
-        if result.get("vefat_hicri") not in (None, ""):
-            merged["vefat_hicri"] = result["vefat_hicri"]
-        if result.get("vefat_miladi") not in (None, ""):
-            merged["vefat_miladi"] = result["vefat_miladi"]
-        if int(result.get("hicri_asir", 0) or 0) > 0:
-            merged["hicri_asir"] = int(result["hicri_asir"])
-        if int(result.get("miladi_yy", 0) or 0) > 0:
-            merged["miladi_yy"] = int(result["miladi_yy"])
-        if result.get("asir_klasoru"):
-            merged["_ai_asir_klasoru"] = result["asir_klasoru"]
-    merged["kitap_adi"] = build_bilingual_title_prefix(merged)
-    return merged
-
-
-def _merge_ai_into_edited_metadata(
-    edited: Dict[str, Any], ai_meta: Dict[str, Any], original: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Kullanıcının elle değiştirmediği alanlarda AI künyesini öncelikli uygular."""
-    merged = dict(edited)
-    if not ai_meta.get("_ai_verified"):
-        return merged
-    keys = (
-        "kitap_adi_arapca",
-        "ana_kitap_adi_ar",
-        "cilt_no",
-        "muellif",
-        "vefat_hicri",
-        "vefat_miladi",
-        "hicri_asir",
-        "miladi_yy",
-    )
-    unknown = {"", "-", "?", "Belirsiz", "Bilinmiyor", "Müellifi Belirsiz", "0", 0, None}
-    for key in keys:
-        ai_val = ai_meta.get(key)
-        if ai_val in unknown:
-            continue
-        cur_val = merged.get(key)
-        orig_val = original.get(key)
-        if cur_val in unknown or str(cur_val).strip() == str(orig_val).strip():
-            merged[key] = ai_val
-    merged["kitap_adi"] = build_bilingual_title_prefix(merged)
-    merged["_ai_verified"] = True
-    merged["_ai_source"] = ai_meta.get("_ai_source", "")
-    if "_cilt_no_belirsiz" in ai_meta:
-        merged["_cilt_no_belirsiz"] = bool(ai_meta["_cilt_no_belirsiz"])
-    return merged
-
-
-def _render_direct_archive_preview(
-    pending: Dict[str, Any], archiver: CenturyArchiver
-) -> None:
-    """Doğrudan arşivleme öncesinde AI künyesini düzenlenebilir kutularda gösterir."""
-    meta = dict(pending.get("metadata") or {})
-    filename = str(pending.get("filename") or "Eser")
-    pages = pending.get("pages") or []
-    direct_meta_slot = (
-        f"{pending.get('sha256', '')}_{int(pending.get('meta_version', 0) or 0)}"
-    )
-
-    with st.container(border=True):
-        st.markdown(
-            f"<div style='font-size:1.02rem;font-weight:700;color:#1B365D;'>"
-            f"🏷️ Kayıt Öncesi Künye Doğrulaması — {html.escape(filename)}</div>",
-            unsafe_allow_html=True,
-        )
-        st.caption(
-            "Google Drive'a yazmadan önce eserin Arapça adı, müellifi ve Hicrî vefat yılı "
-            "EVREN DeepSeek (yedek: Gemini) ile doğrulandı. Aşağıdaki alanları düzenleyebilirsiniz."
-        )
-        if meta.get("_ai_verified"):
-            st.success(
-                f"🤖 AI künye doğrulaması tamamlandı ({meta.get('_ai_source') or 'AI'}). "
-                f"Hesaplanan asır klasörü: `{meta.get('_ai_asir_klasoru') or '-'}`"
-            )
-        else:
-            st.warning(
-                "AI doğrulaması yapılamadı; yerel künye gösteriliyor. "
-                f"{(meta.get('_ai_error') or '')[:300]}"
-            )
-
-        c1, c2 = st.columns(2)
-        with c1:
-            kitap_ar = st.text_input(
-                "Eser Adı (Arapça)",
-                value=str(meta.get("kitap_adi_arapca", "")),
-                key=f"direct_meta_ar_{direct_meta_slot}",
-            )
-            kitap_tr = st.text_input(
-                "Eser Adı (Türkçe / Transliterasyon)",
-                value=str(
-                    meta.get("kitap_adi_turkce") or meta.get("kitap_adi") or ""
+def _prepare_files(
+    uploaded_files: List[Any],
+    custom_range: bool,
+    start_page: int,
+    end_page: Optional[int],
+) -> List[Dict[str, Any]]:
+    prepared: List[Dict[str, Any]] = []
+    for uploaded in uploaded_files:
+        data = uploaded.getvalue()
+        name = uploaded.name
+        ext = Path(name).suffix.lower()
+        sha256_hex = ""
+        md5_hex = ""
+        if ext == ".pdf":
+            sha256_hex, md5_hex = _get_or_compute_pdf_hashes(uploaded, data)
+        prepared.append(
+            {
+                "file": uploaded,
+                "name": name,
+                "data": data,
+                "ext": ext,
+                "size": len(data),
+                "pdf_sha256": sha256_hex,
+                "pdf_md5": md5_hex,
+                "effective_pages": _effective_page_count(
+                    name, data, custom_range, start_page, end_page
                 ),
-                key=f"direct_meta_tr_{direct_meta_slot}",
-            )
-            muellif = st.text_input(
-                "Müellif",
-                value=str(meta.get("muellif", "")),
-                key=f"direct_meta_author_{direct_meta_slot}",
-            )
-        with c2:
-            vh_col, vm_col = st.columns(2)
-            with vh_col:
-                vefat_hicri = st.text_input(
-                    "Vefat (Hicrî)",
-                    value=str(meta.get("vefat_hicri", "Belirsiz")),
-                    key=f"direct_meta_vh_{direct_meta_slot}",
-                )
-            with vm_col:
-                vefat_miladi = st.text_input(
-                    "Vefat (Miladî)",
-                    value=str(meta.get("vefat_miladi", "Belirsiz")),
-                    key=f"direct_meta_vm_{direct_meta_slot}",
-                )
-            ha_col, my_col, cno_col = st.columns(3)
-            with ha_col:
-                hicri_asir = int(
-                    st.number_input(
-                        "Hicrî Asır",
-                        min_value=0,
-                        max_value=20,
-                        value=max(0, min(20, int(meta.get("hicri_asir", 0) or 0))),
-                        key=f"direct_meta_ha_{direct_meta_slot}",
-                    )
-                )
-            with my_col:
-                miladi_yy = int(
-                    st.number_input(
-                        "Miladî Yüzyıl",
-                        min_value=0,
-                        max_value=25,
-                        value=max(0, min(25, int(meta.get("miladi_yy", 0) or 0))),
-                        key=f"direct_meta_my_{direct_meta_slot}",
-                    )
-                )
-            with cno_col:
-                cilt_no = int(
-                    st.number_input(
-                        "Cilt No",
-                        min_value=1,
-                        max_value=500,
-                        value=max(1, int(meta.get("cilt_no", 1) or 1)),
-                        key=f"direct_meta_cilt_{pending.get('sha256', '')}",
-                    )
-                )
-
-        base_cilt_no = max(1, int(meta.get("cilt_no", 1) or 1))
-        edited_meta = {
-            "kitap_adi_arapca": kitap_ar.strip(),
-            "ana_kitap_adi_ar": kitap_ar.strip(),
-            "kitap_adi_turkce": kitap_tr.strip() or "İsimsiz Eser",
-            "muellif": muellif.strip() or "Müellifi Belirsiz",
-            "vefat_hicri": vefat_hicri.strip() or "Belirsiz",
-            "vefat_miladi": vefat_miladi.strip() or "Belirsiz",
-            "hicri_asir": hicri_asir,
-            "miladi_yy": miladi_yy,
-            "cilt_no": cilt_no,
-            "cilt_adi_arapca": default_arabic_volume_name(cilt_no),
-            "cok_ciltli": cilt_no > 1,
-            "_cilt_no_belirsiz": bool(meta.get("_cilt_no_belirsiz"))
-            and cilt_no == base_cilt_no,
-        }
-        edited_meta["kitap_adi"] = build_bilingual_title_prefix(edited_meta)
-
-        preview = archiver.preview_target_folders(edited_meta)
-        st.caption(
-            f"📁 Hedef Konum: `{preview.get('relative_path') or (preview['century_folder_name'] + ' / ' + preview['md_filename'])}`"
-        )
-
-        btn_ai, btn_save, btn_cancel = st.columns([2.0, 1.8, 0.9])
-        with btn_ai:
-            if st.button(
-                "🤖 Yapay Zeka ile Künye & Vefat Tarihini Doğrula",
-                use_container_width=True,
-                key=f"direct_ai_verify_{pending.get('sha256', '')}",
-            ):
-                with st.spinner(
-                    "EVREN deepseek-v4.1-flash ile künye doğrulanıyor (yedek: Gemini 2.5 Flash)..."
-                ):
-                    pending["metadata"] = _verify_metadata_for_pages(
-                        filename=filename,
-                        pages=pages,
-                        evren_api_keys=pending.get("evren_api_keys", ""),
-                        gemini_api_key=pending.get("gemini_api_key", ""),
-                        base_meta=meta,
-                        title_hint=kitap_ar,
-                    )
-                    pending["meta_version"] = (
-                        int(pending.get("meta_version", 0) or 0) + 1
-                    )
-                st.session_state["pending_direct_archive"] = pending
-                st.rerun()
-        with btn_save:
-            if st.button(
-                "💾 Onayla ve Arşivle",
-                type="primary",
-                use_container_width=True,
-                key=f"direct_archive_save_{pending.get('sha256', '')}",
-            ):
-                with st.spinner("Eser tekil Markdown olarak arşive yazılıyor..."):
-                    arch_res = archiver.archive_volume(
-                        pages=pages,
-                        metadata=edited_meta,
-                        sha256=str(pending.get("sha256") or ""),
-                        source_filename=filename,
-                        conversion_method=str(pending.get("method") or "OCR"),
-                    )
-                st.session_state.pop("pending_direct_archive", None)
-                st.session_state["last_direct_archive_result"] = arch_res
-                st.success(
-                    f"✓ Arşivlendi: `{arch_res.get('relative_path') or (arch_res['century_folder_name'] + ' / ' + arch_res['md_filename'])}`"
-                )
-                md_name = arch_res.get("md_filename") or "Kitap.md"
-                st.download_button(
-                    f"⬇️ {md_name} İndir",
-                    data=arch_res["md_content"].encode("utf-8"),
-                    file_name=md_name,
-                    mime="text/markdown",
-                    use_container_width=True,
-                )
-        with btn_cancel:
-            if st.button(
-                "İptal",
-                use_container_width=True,
-                key=f"direct_archive_cancel_{pending.get('sha256', '')}",
-            ):
-                st.session_state.pop("pending_direct_archive", None)
-                st.rerun()
-
-
-def _activate_pending_mukabele_item(queue_index: int) -> None:
-    queue: List[Dict[str, Any]] = st.session_state.get("mukabele_pending_queue", [])
-    if not queue or queue_index < 0 or queue_index >= len(queue):
-        return
-    for k in list(st.session_state.keys()):
-        if str(k).startswith("mukabele_editor_"):
-            del st.session_state[k]
-    st.session_state.pop("mukabele_selected_idx", None)
-    st.session_state.pop("last_archive_result", None)
-
-    selected = queue[queue_index]
-    st.session_state["mukabele_pending_active_idx"] = queue_index
-    st.session_state["active_conversion_job"] = selected["job"]
-    st.session_state["extracted_metadata"] = {**selected["metadata"]}
-    st.session_state["mukabele_meta_version"] = (
-        int(st.session_state.get("mukabele_meta_version", 0) or 0) + 1
-    )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 1. ÜST SATIR (`st.columns([2, 1])`): BAŞLIK ŞERİDİ + CLOUD KREDİSİ KARTI
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _compact_html(raw_html: str) -> str:
-    """Çok satırlı HTML şablonlarındaki boş satırları ve 4-boşluklu girintileri temizleyerek
-    CommonMark'ın kapanış `</div>` etiketlerini metin/kod bloğu olarak ekrana basmasını kesin önler.
-    """
-    return "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
-
-
-def _render_top_bar_with_quota(
-    storage: StorageManager,
-    quota_guard: QuotaGuard,
-    total_books: int,
-    pending_mukabele_count: int,
-) -> None:
-    """Ana ekranın üst kısmında `st.columns([2, 1])` ile solda kurumsal başlık şeridi ve
-    durum rozetlerini, sağda ise 4 metrikli Cloud Kredisi & OCR Maliyet Takibi kartını çizer.
-    """
-    col_header, col_quota = st.columns([2, 1], gap="medium")
-
-    with col_header:
-        if storage.is_drive_connected:
-            drive_badge = (
-                "<span class='ilmi-badge ilmi-badge-green'>🟢 Drive Bağlı</span>"
-            )
-        else:
-            drive_badge = (
-                "<span class='ilmi-badge ilmi-badge-gold'>🟡 Yerel Arşiv</span>"
-            )
-
-        motor_badge = (
-            "<span class='ilmi-badge ilmi-badge-navy'>⚡ 0 Kota Yerel Motor</span>"
-        )
-        books_badge = (
-            f"<span class='ilmi-badge ilmi-badge-gold'>📚 {total_books:,} Eser</span>"
-        )
-        badges_joined = " ".join(
-            b
-            for b in (
-                drive_badge,
-                motor_badge,
-                books_badge,
-                (
-                    f"<span class='ilmi-badge ilmi-badge-gold'>🔍 {pending_mukabele_count} Mukabele</span>"
-                    if pending_mukabele_count > 0
-                    else ""
-                ),
-            )
-            if b
-        )
-
-        st.markdown(
-            _compact_html(
-                f"""
-                <div class="ilmi-header-bar">
-                    <div class="ilmi-brand-wrap">
-                        <div class="ilmi-crest">🏛️</div>
-                        <div>
-                            <h1 class="ilmi-header-title">İlmî Dijital Arşiv ve Dönüştürme Merkezi</h1>
-                            <div class="ilmi-header-sub">Klasik Arapça, Urduca ve Osmanlıca Eserler İçin Tekil Markdown &amp; Bulut Kütüphane Sistemi</div>
-                        </div>
-                    </div>
-                    <div class="ilmi-badges-row">{badges_joined}</div>
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-
-    with col_quota:
-        quota_guard.render_top_right_widget()
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2. SADELEŞTİRİLMİŞ SOL MENÜ (`ayarlar.json` OTOMATİK KAYIT DESTEKLİ)
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-@st.fragment(run_every=2)
-def _render_evren_credit_live(tracker: EvrenCreditTracker) -> None:
-    """EVREN kalan kredisi, okunan sayfa ve token sayacını 2 saniyede bir tazeler."""
-    credit_state = tracker.get_state()
-    st.progress(
-        min(1.0, max(0.0, float(credit_state["kalan_yuzde"]) / 100.0)),
-        text=(
-            f"Kalan: {credit_state['kalan_bakiye']:,.2f} / "
-            f"{credit_state['baslangic_bakiye']:,.2f} kredi "
-            f"(%{credit_state['kalan_yuzde']:.1f})"
-        ),
-    )
-    st.caption(
-        f"📖 Okunan sayfa: **{int(credit_state['okunan_sayfa']):,}** · "
-        f"🔤 Token: **{int(credit_state['toplam_token']):,}** · "
-        f"🧮 Harcanan: **{float(credit_state['harcanan_kredi']):,.2f}** kredi"
-    )
-
-
-def _render_sidebar() -> Dict[str, Any]:
-    """Sol yan menü:
-    - `ayarlar.json` ve `token.json` üzerinden tüm bilgileri F5/yeniden başlatmada otomatik hazır getirir.
-    - Kutular değiştikçe `ayarlar.json` dosyasına anında otomatik kaydeder.
-    - Bağlantı aktifse yalnızca yeşil durum özetini gösterir; ayarları açılır panelde gizler.
-    - '🔄 Aylık Harcama Sayacını Sıfırla' butonunu ve hızlı istatistik kartlarını içerir.
-    """
-    persisted = _ensure_persistent_session_defaults()
-    evren_credit_tracker = EvrenCreditTracker()
-
-    cs_disk_path = Path(
-        os.getenv("GOOGLE_CLIENT_SECRET_FILE", DEFAULT_CLIENT_SECRET_FILE)
-    )
-    tok_disk_path = Path(
-        os.getenv("GOOGLE_OAUTH_TOKEN_FILE", DEFAULT_OAUTH_TOKEN_FILE)
-    )
-
-    if "cfg_client_secret_dict" not in st.session_state and cs_disk_path.exists():
-        try:
-            loaded_cs = json.loads(cs_disk_path.read_text(encoding="utf-8"))
-            st.session_state["cfg_client_secret_dict"] = validate_oauth_client_config(
-                loaded_cs
-            )
-        except Exception:
-            pass
-
-    storage = load_storage_manager_from_env(
-        service_account_dict=st.session_state.get("cfg_service_account_dict"),
-        drive_root_folder_id=st.session_state.get("cfg_drive_root_id", ""),
-        default_budget_usd=float(
-            st.session_state.get("cfg_monthly_budget", DEFAULT_MONTHLY_BUDGET_USD)
-        ),
-        oauth_token_dict=st.session_state.get("cfg_oauth_token_dict"),
-        oauth_token_file=tok_disk_path,
-        settings_file=DEFAULT_SETTINGS_FILE,
-    )
-    quota_guard = QuotaGuard(
-        storage=storage,
-        default_budget_usd=float(
-            st.session_state.get("cfg_monthly_budget", DEFAULT_MONTHLY_BUDGET_USD)
-        ),
-    )
-    quota_status = quota_guard.get_status()
-    lookup = DriveLookup(storage=storage)
-    index_data = lookup.load_index()
-
-    books = index_data.get("kitaplar", [])
-    total_books = len(books)
-    total_centuries = len(
-        {b.get("asir_klasoru", UNKNOWN_CENTURY_FOLDER) for b in books}
-    )
-    last_sync_str = _get_last_sync_display(storage, index_data)
-
-    with st.sidebar:
-        st.markdown(
-            "<div style='font-size:0.98rem;font-weight:700;color:#1B365D;"
-            "letter-spacing:0.01em;margin-bottom:0.55rem;'>🏛️ Arşiv Yönetim Paneli</div>",
-            unsafe_allow_html=True,
-        )
-
-        quota_guard.render_sidebar_usage_bar()
-
-        summary = storage.get_storage_summary()
-        unsynced = (
-            storage.get_unsynced_local_stats()
-            if storage.is_drive_connected
-            else {
-                "pending_files": 0,
-                "synced_files": 0,
-                "total_local_files": 0,
-                "pending_books": 0,
             }
         )
+    return prepared
 
-        if storage.is_drive_connected:
-            folder_label = html.escape(
-                summary.get("root_folder_name") or str(storage.root_id)[:18]
-            )
-            email_line = (
-                f"<div style='font-size:0.75rem;color:#047857;margin-top:2px;'>"
-                f"{html.escape(str(summary['drive_user_email']))}</div>"
-                if summary.get("drive_user_email")
-                else ""
-            )
-            quota_line = (
-                f"<div style='font-size:0.73rem;color:#065F46;margin-top:2px;'>"
-                f"Drive Alanı: <b>{html.escape(str(summary['drive_quota_usage_human']))}</b> / "
-                f"{html.escape(str(summary['drive_quota_limit_human']))}</div>"
-                if storage.drive_quota_limit_bytes
-                else ""
-            )
-            st.markdown(
-                _compact_html(
-                    f"""
-                    <div class="ilmi-conn-active">
-                        <div style="font-size:0.82rem;font-weight:700;color:#065F46;">🟢 Google Drive Bağlı ({folder_label})</div>
-                        {email_line}
-                        {quota_line}
-                    </div>
-                    """
-                ),
-                unsafe_allow_html=True,
-            )
 
-            sync_label = (
-                f"☁️ Yerel Kütüphaneyi Drive'a Hızlı Senkronize Et ({unsynced['pending_files']} yeni)"
-                if unsynced["pending_files"] > 0
-                else "☁️ Yerel Kütüphaneyi Drive'a Hızlı Senkronize Et"
+def build_zip_bytes(results: List[Dict[str, Any]]) -> bytes:
+    buffer = io.BytesIO()
+    used_names: set[str] = set()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for result in results:
+            name = str(result.get("download_name") or "Kitap.md")
+            stem, suffix = os.path.splitext(name)
+            candidate = name
+            counter = 2
+            while candidate in used_names:
+                candidate = f"{stem}_{counter}{suffix}"
+                counter += 1
+            used_names.add(candidate)
+            archive.writestr(candidate, str(result.get("markdown") or "").encode("utf-8"))
+    return buffer.getvalue()
+
+
+def _reset_to_upload() -> None:
+    for key in (
+        "results",
+        "conversion_errors",
+        "conversion_summary",
+        "last_gemini_enabled",
+        "drive_force_reconvert",
+    ):
+        st.session_state.pop(key, None)
+    st.session_state["uploader_round"] = (
+        int(st.session_state.get("uploader_round", 0) or 0) + 1
+    )
+    st.rerun()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SOL YAN PANEL (`with st.sidebar:` — ⚙️ Ayarlar)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def render_sidebar(
+    evren_keys: List[str],
+    evren_source: str,
+    gemini_key: str,
+    gemini_source: str,
+    drive_mgr: DriveManager,
+    uploaded_pdf_hashes: List[Tuple[str, str, int]],
+) -> Dict[str, Any]:
+    with st.sidebar:
+        st.markdown("## ⚙️ Ayarlar")
+
+        # Kişisel EVREN Bağlantı Durumu (üstte)
+        if evren_keys:
+            st.html(
+                '<div class="ik-sb-status ik-sb-status-ok">'
+                "<strong>🟢 EVREN Bağlı (Kişisel Kota)</strong><br>"
+                f"Anahtar: <code>{_esc(mask_api_key(evren_keys[0]))}</code>"
+                f" · {_esc(evren_source)}"
+                "</div>"
             )
             if st.button(
-                sync_label,
-                type="primary" if unsynced["pending_files"] > 0 else "secondary",
-                use_container_width=True,
-                key="sidebar_fast_drive_sync_btn",
+                "Anahtarı Değiştir",
+                key="sb_change_evren_btn",
+                icon=":material/key:",
+                width="stretch",
             ):
-                sync_t0 = time.perf_counter()
-                sb_prog = st.progress(
-                    0.0,
-                    text="☁️ Asır klasörleri önbelleğe alınıyor (8 paralel kanal)...",
-                )
-
-                def _on_sb_sync(done_cnt: int, tot_cnt: int, rel_p: str) -> None:
-                    pct_s = min(1.0, done_cnt / max(1, tot_cnt))
-                    rate_s = done_cnt / max(0.001, time.perf_counter() - sync_t0)
-                    sb_prog.progress(
-                        pct_s,
-                        text=f"☁️ [{done_cnt}/{tot_cnt}] ({rate_s:.1f}/sn) — {Path(rel_p).name[:36]}",
-                    )
-
-                try:
-                    sync_res = storage.sync_local_library_to_drive(
-                        max_workers=8,
-                        progress_callback=_on_sb_sync,
-                    )
-                    sb_prog.progress(
-                        1.0,
-                        text=f"✅ {sync_res['uploaded_files']} dosya senkronize edildi ({sync_res['elapsed_sec']} sn).",
-                    )
-                    last_sync_str = datetime.now().strftime("%d.%m.%Y %H:%M")
-                except Exception as exc:
-                    st.error(f"Senkronizasyon hatası: {exc}")
-        else:
-            err_hint = (
-                f"<div style='font-size:0.73rem;color:#92400E;margin-top:3px;'>"
-                f"{html.escape(str(storage.connection_error)[:120])}</div>"
-                if storage.connection_error
-                else ""
-            )
-            st.markdown(
-                _compact_html(
-                    f"""
-                    <div class="ilmi-conn-local">
-                        <div style="font-size:0.82rem;font-weight:700;color:#7C5816;">🟡 Yerel Depo Aktif ({DEFAULT_LOCAL_ROOT}/)</div>
-                        <div style="font-size:0.73rem;color:#78350F;margin-top:2px;">Bulut senkronizasyonu için aşağıdaki panelden bağlanın.</div>
-                        {err_hint}
-                    </div>
-                    """
-                ),
-                unsafe_allow_html=True,
-            )
-
-        # ── TEK BİR TEMİZ AÇILIR PANEL: "⚙️ Sistem ve Bulut Bağlantıları" ──
-        oauth_waiting = bool(st.session_state.get("oauth_rebind_mode"))
-        expand_settings = (not storage.is_drive_connected) and oauth_waiting
-
-        with st.expander("⚙️ Sistem ve Bulut Bağlantıları", expanded=expand_settings):
-            s_tab_cloud, s_tab_ocr = st.tabs(["☁️ Drive & OAuth", "🔑 API & Bütçe"])
-
-            with s_tab_cloud:
-                raw_drive_input = st.text_input(
-                    "Google Drive Ana Klasör ID (veya Linki)",
-                    value=st.session_state.get("cfg_drive_root_id", ""),
-                    placeholder="1AbCdEfGhIjKlMnOpQrStUv...",
-                    help="Değiştirdiğiniz anda ayarlar.json içine kalıcı olarak kaydedilir.",
-                ).strip()
-                clean_drive_id = extract_drive_folder_id(raw_drive_input)
-                if clean_drive_id != st.session_state.get("cfg_drive_root_id", ""):
-                    st.session_state["cfg_drive_root_id"] = clean_drive_id
-                    save_persistent_settings(
-                        {"drive_root_folder_id": clean_drive_id},
-                        settings_path=DEFAULT_SETTINGS_FILE,
-                    )
-                    st.rerun()
-
-                active_client_secret: Optional[Dict[str, Any]] = st.session_state.get(
-                    "cfg_client_secret_dict"
-                )
-                oauth_token_active: Optional[Dict[str, Any]] = st.session_state.get(
-                    "cfg_oauth_token_dict"
-                )
-                has_saved_token = (
-                    oauth_token_active is not None
-                    or tok_disk_path.exists()
-                    or storage.is_drive_connected
-                )
-
-                if has_saved_token and not st.session_state.get("oauth_rebind_mode"):
-                    if summary.get("auth_source") == "st_secrets" and not tok_disk_path.exists():
-                        st.caption("✓ Streamlit Cloud `st.secrets` ile otomatik bağlı.")
-                    else:
-                        st.caption("✓ Kalıcı `token.json` ve klasör ayarları kayıtlı.")
-                    tc1, tc2 = st.columns(2)
-                    with tc1:
-                        if tok_disk_path.exists():
-                            st.download_button(
-                                "⬇️ token.json",
-                                data=tok_disk_path.read_bytes(),
-                                file_name="token.json",
-                                mime="application/json",
-                                use_container_width=True,
-                            )
-                    with tc2:
-                        if st.button("🗑️ Yetkiyi Sil", use_container_width=True):
-                            st.session_state.pop("cfg_oauth_token_dict", None)
-                            st.session_state["oauth_rebind_mode"] = False
-                            if tok_disk_path.exists():
-                                try:
-                                    tok_disk_path.unlink()
-                                except OSError:
-                                    pass
-                            st.rerun()
-
-                    if st.button(
-                        "🔄 Hesabı Değiştir",
-                        use_container_width=True,
-                        key="oauth_rebind_toggle_btn",
-                    ):
-                        st.session_state["oauth_rebind_mode"] = True
-                        if active_client_secret:
-                            start_background_oauth_listener(
-                                client_config=active_client_secret,
-                                token_save_path=tok_disk_path,
-                                client_secret_save_path=cs_disk_path,
-                                force_restart=True,
-                            )
-                        st.rerun()
-                else:
-                    st.caption("1) OAuth `client_secret.json` yükleyin:")
-                    cs_upload = st.file_uploader(
-                        "client_secret.json",
-                        type=["json"],
-                        label_visibility="collapsed",
-                        key="oauth_client_secret_uploader",
-                    )
-                    if cs_upload is not None:
-                        cs_bytes = cs_upload.getvalue()
-                        if st.session_state.get("_last_cs_bytes") != cs_bytes:
-                            try:
-                                valid_cs = validate_oauth_client_config(
-                                    json.loads(cs_bytes.decode("utf-8"))
-                                )
-                                cs_disk_path.write_text(
-                                    json.dumps(valid_cs, ensure_ascii=False, indent=2),
-                                    encoding="utf-8",
-                                )
-                                st.session_state["cfg_client_secret_dict"] = valid_cs
-                                st.session_state["_last_cs_bytes"] = cs_bytes
-                                active_client_secret = valid_cs
-                                st.rerun()
-                            except Exception as exc:
-                                st.error(f"Geçersiz client_secret.json: {exc}")
-
-                    if active_client_secret is not None:
-                        try:
-                            bg_listener = start_background_oauth_listener(
-                                client_config=active_client_secret,
-                                token_save_path=tok_disk_path,
-                                client_secret_save_path=cs_disk_path,
-                            )
-                            if (
-                                bg_listener.get("status") == "completed"
-                                and bg_listener.get("token_dict")
-                            ):
-                                st.session_state["cfg_oauth_token_dict"] = bg_listener[
-                                    "token_dict"
-                                ]
-                                st.session_state["oauth_rebind_mode"] = False
-                                st.rerun()
-
-                            st.link_button(
-                                "🔗 Google Hesabıyla Drive'ı Bağla",
-                                bg_listener["auth_url"],
-                                type="primary",
-                                use_container_width=True,
-                            )
-                            st.caption(
-                                f"Dinleyici aktif (`localhost:{bg_listener['port']}`). "
-                                "Uzak sunucudaysanız yönlendirilen URL'yi aşağıya yapıştırın:"
-                            )
-                        except Exception:
-                            pass
-
-                        try:
-                            _, _, manual_redir = build_oauth_manual_authorization_url(
-                                active_client_secret
-                            )
-                            pasted_code = st.text_input(
-                                "Yönlendirilen URL veya Kod",
-                                placeholder="http://localhost:8085/?code=4/0A...",
-                                label_visibility="collapsed",
-                                key="manual_oauth_code_input",
-                            )
-                            if pasted_code.strip():
-                                if st.button(
-                                    "✅ Kodu Doğrula ve Kaydet",
-                                    use_container_width=True,
-                                    key="exchange_manual_oauth_btn",
-                                ):
-                                    try:
-                                        token_dict = exchange_oauth_code_for_token(
-                                            client_config=active_client_secret,
-                                            code_or_redirect_url=pasted_code,
-                                            redirect_uri=manual_redir,
-                                            code_verifier=None,
-                                            token_save_path=tok_disk_path,
-                                            client_secret_save_path=cs_disk_path,
-                                        )
-                                        st.session_state["cfg_oauth_token_dict"] = (
-                                            token_dict
-                                        )
-                                        st.session_state["oauth_rebind_mode"] = False
-                                        st.rerun()
-                                    except Exception as exc:
-                                        st.error(f"Doğrulama hatası: {exc}")
-                        except Exception:
-                            pass
-
-                    st.caption("veya hazır `token.json` yükleyin:")
-                    tok_upload = st.file_uploader(
-                        "token.json",
-                        type=["json"],
-                        label_visibility="collapsed",
-                        key="oauth_token_direct_uploader",
-                    )
-                    if tok_upload is not None:
-                        tok_bytes = tok_upload.getvalue()
-                        if st.session_state.get("_last_tok_bytes") != tok_bytes:
-                            try:
-                                tok_parsed = json.loads(tok_bytes.decode("utf-8"))
-                                if (
-                                    "refresh_token" not in tok_parsed
-                                    and "token" not in tok_parsed
-                                ):
-                                    raise ValueError("Geçerli bir OAuth token.json değil.")
-                                save_oauth_token_file(tok_parsed, tok_disk_path)
-                                st.session_state["cfg_oauth_token_dict"] = tok_parsed
-                                st.session_state["_last_tok_bytes"] = tok_bytes
-                                st.session_state["oauth_rebind_mode"] = False
-                                st.rerun()
-                            except Exception as exc:
-                                st.error(f"token.json hatası: {exc}")
-
-                    if has_saved_token and st.session_state.get("oauth_rebind_mode"):
-                        if st.button("İptal", use_container_width=True):
-                            st.session_state["oauth_rebind_mode"] = False
-                            st.rerun()
-
-            with s_tab_ocr:
-                cur_gem_txt = st.session_state.get("cfg_gemini_key", "") or ""
-                cur_evren_txt = st.session_state.get("cfg_evren_keys", "") or ""
-                gem_list = parse_api_key_list(cur_gem_txt)
-                evren_list = parse_api_key_list(cur_evren_txt)
-                st.caption(
-                    f"🔑 Anahtar havuzu: **EVREN {len(evren_list)}** · **Gemini {len(gem_list)}** — "
-                    "kredi/limit biten anahtardan sıradakine, tüm EVREN anahtarları bitince Gemini havuzuna otomatik geçilir."
-                )
-                if evren_list or gem_list:
-                    st.caption(
-                        "Kayıtlı: "
-                        + ", ".join(
-                            [f"EVREN {mask_api_key(k)}" for k in evren_list[:3]]
-                            + [f"Gemini {mask_api_key(k)}" for k in gem_list[:3]]
-                        )
-                    )
-                with st.expander(
-                    "✏️ API anahtar havuzlarını düzenle",
-                    expanded=not (evren_list or gem_list),
-                ):
-                    evren_txt_val = st.text_area(
-                        "EVREN API Anahtarları (EVREN_API_KEY)",
-                        value="\n".join(evren_list),
-                        height=90,
-                        placeholder="evren-anahtar-1\nevren-anahtar-2",
-                        help="Alt alta veya virgülle birden fazla anahtar girebilirsiniz. ayarlar.json içine kaydedilir (.gitignore ile gizli).",
-                    )
-                    gemini_txt_val = st.text_area(
-                        "Gemini API Anahtarları (GEMINI_API_KEY)",
-                        value="\n".join(gem_list),
-                        height=90,
-                        placeholder="AIza...\nAIza...",
-                        help="Ücretsiz katman Gemini (gemini-2.5-flash) anahtarları. Tier-1 modu ilk anahtarı kullanır.",
-                    )
-                    norm_evren = "\n".join(parse_api_key_list(evren_txt_val))
-                    norm_gem = "\n".join(parse_api_key_list(gemini_txt_val))
-                    if norm_evren != "\n".join(evren_list) or norm_gem != "\n".join(gem_list):
-                        st.session_state["cfg_evren_keys"] = norm_evren
-                        st.session_state["cfg_gemini_key"] = norm_gem
-                        save_persistent_settings(
-                            {"evren_api_keys": norm_evren, "gemini_api_key": norm_gem},
-                            settings_path=DEFAULT_SETTINGS_FILE,
-                        )
-                        st.rerun()
-
-                new_budget = float(
-                    st.number_input(
-                        "Aylık Bütçe ($)",
-                        min_value=0.0,
-                        max_value=5000.0,
-                        value=float(quota_status["aylik_butce_usd"]),
-                        step=5.0,
-                        format="%.2f",
-                        help="Değiştirildiği anda ayarlar.json ve kullanim_kotasi.json dosyalarına otomatik kaydedilir.",
-                    )
-                )
-                if abs(new_budget - float(quota_status["aylik_butce_usd"])) > 1e-4:
-                    st.session_state["cfg_monthly_budget"] = new_budget
-                    quota_guard.set_monthly_budget(new_budget)
-                    st.rerun()
-
-                st.caption(
-                    "✓ Girilen tüm ayarlar `ayarlar.json` içine otomatik kaydedilir."
-                )
-
-        # ── BASEER ULTRA GPU OCR BAĞLANTISI ──
-        with st.expander(
-            "🛰️ Baseer Ultra GPU OCR (Colab L4/A100)",
-            expanded=not bool(st.session_state.get("cfg_baseer_url")),
-        ):
-            baseer_url_value = st.text_input(
-                "Baseer GPU URL",
-                value=st.session_state.get("cfg_baseer_url", ""),
-                placeholder="https://xxxx-xx-xx-xx-xx.ngrok-free.app/v1",
-                help=(
-                    "Colab L4/A100 üzerinde çalışan Baseer Ultra OCR sunucusunun "
-                    "OpenAI uyumlu adresi. /v1 eksikse otomatik eklenir; ayarlar.json içine kaydedilir."
-                ),
-            ).strip()
-            if baseer_url_value != st.session_state.get("cfg_baseer_url", ""):
-                st.session_state["cfg_baseer_url"] = baseer_url_value
-                save_persistent_settings(
-                    {"baseer_gpu_url": baseer_url_value},
-                    settings_path=DEFAULT_SETTINGS_FILE,
-                )
-            if st.button(
-                "Bağlantıyı Test Et",
-                use_container_width=True,
-                key="baseer_connection_test_btn",
-            ):
-                with st.spinner("Baseer GPU uç noktası sınanıyor..."):
-                    st.session_state["baseer_test_result"] = test_baseer_connection(
-                        baseer_url_value
-                    )
-            baseer_test_result = st.session_state.get("baseer_test_result")
-            if baseer_test_result:
-                ok_b, msg_b = baseer_test_result
-                if ok_b:
-                    st.success(msg_b)
-                else:
-                    st.error(msg_b)
-
-        # ── EVREN KREDİ & OKUNAN SAYFA SAYACI ──
-        if "cfg_evren_start_credit" not in st.session_state:
-            st.session_state["cfg_evren_start_credit"] = float(
-                evren_credit_tracker.get_state().get("baslangic_kredi", 0.0)
-            )
-        with st.container(border=True):
-            st.markdown(
-                "<div style='font-size:0.86rem;font-weight:700;color:#1B365D;'>"
-                "💳 EVREN Kredi &amp; Okunan Sayfa Sayacı</div>",
-                unsafe_allow_html=True,
-            )
-            st.number_input(
-                "Başlangıç Kredisi / Bakiyesi",
-                min_value=0.0,
-                max_value=10_000_000.0,
-                step=100.0,
-                format="%.2f",
-                key="cfg_evren_start_credit",
-                help="EVREN panelindeki mevcut kredi bakiyenizi girin; kalan bakiye canlı hesaplanır.",
-            )
-            credit_state = evren_credit_tracker.get_state()
-            if abs(
-                float(st.session_state["cfg_evren_start_credit"])
-                - float(credit_state.get("baslangic_kredi", 0.0))
-            ) > 1e-6:
-                evren_credit_tracker.set_starting_credit(
-                    float(st.session_state["cfg_evren_start_credit"])
-                )
-            _render_evren_credit_live(evren_credit_tracker)
-            if st.button(
-                "🔄 EVREN Sayaçlarını Sıfırla",
-                use_container_width=True,
-                key="reset_evren_credit_btn",
-                help="Okunan sayfa ve token sayaçlarını sıfırlar; başlangıç bakiyesi korunur.",
-            ):
-                evren_credit_tracker.reset_usage(keep_starting_credit=True)
+                st.session_state.pop("user_evren_api_key", None)
+                st.session_state["evren_manual_disconnect"] = True
                 st.rerun()
-
-        # İlk çalışmada yerel `.env` üzerinden gelen değerler varsa (ve bulut `st.secrets` modu değilse) `ayarlar.json` kaydet
-        cloud_tok_obj, cloud_tok_src = resolve_cloud_oauth_token()
-        if (
-            not Path(DEFAULT_SETTINGS_FILE).exists()
-            and cloud_tok_src != "st_secrets"
-            and (
-                os.getenv("GEMINI_API_KEY", "").strip()
-                or os.getenv("DRIVE_ROOT_FOLDER_ID", "").strip()
+        else:
+            st.html(
+                '<div class="ik-sb-status ik-sb-status-warn">'
+                "<strong>EVREN Anahtarı Bekleniyor</strong><br>"
+                "Ana ekrandaki kutudan kendi ücretsiz EVREN anahtarınızı bağlayabilirsiniz."
+                "</div>"
             )
-        ):
-            save_persistent_settings(persisted, settings_path=DEFAULT_SETTINGS_FILE)
 
-        # ── BÖLÜNMÜŞ MÜELLİF & CİLT BİRLEŞTİRME ──
-        if st.button(
-            "🧹 Drive Arşivindeki Bölünmüş Müellif & Ciltleri Birleştir",
-            use_container_width=True,
-            key="drive_merge_open_btn",
-            help=(
-                "Aynı müellifin farklı yazımlarla açılmış klasörlerini ve aynı kitabın "
-                "dağınık ciltlerini tespit eder; onayınızdan sonra tek klasörde birleştirir."
+        st.divider()
+
+        # 1. Sayfa Aralığı
+        st.markdown("### Sayfa Aralığı")
+        page_mode = st.segmented_control(
+            "Sayfa aralığı modu",
+            options=["Tüm Kitap", "Özel Aralık"],
+            default=st.session_state.get("page_range_mode_pref", "Tüm Kitap"),
+            key="page_range_mode",
+            on_change=_sync_pref,
+            args=("page_range_mode", "page_range_mode_pref", "Tüm Kitap"),
+            required=True,
+            label_visibility="collapsed",
+            width="stretch",
+        )
+        page_mode = page_mode or st.session_state.get("page_range_mode_pref", "Tüm Kitap")
+        custom_range = page_mode == "Özel Aralık"
+        start_page: int = 1
+        end_page: Optional[int] = None
+        if custom_range:
+            c_s, c_e = st.columns(2, gap="small")
+            with c_s:
+                s_val = st.number_input(
+                    "Başlangıç",
+                    min_value=1,
+                    max_value=100000,
+                    step=1,
+                    value=int(st.session_state.get("start_page_pref", 1) or 1),
+                    key="start_page",
+                    on_change=_sync_pref,
+                    args=("start_page", "start_page_pref", 1),
+                )
+            with c_e:
+                e_val = st.number_input(
+                    "Bitiş",
+                    min_value=1,
+                    max_value=100000,
+                    step=1,
+                    value=st.session_state.get("end_page_pref", None),
+                    placeholder="Son",
+                    key="end_page",
+                    on_change=_sync_pref,
+                    args=("end_page", "end_page_pref", None),
+                )
+            start_page = int(s_val or 1)
+            end_page = int(e_val) if e_val is not None else None
+            st.caption("Yalnızca PDF dosyalarına uygulanır.")
+
+        st.divider()
+
+        # 2. Performans & Önbellek
+        st.markdown("### Performans & Önbellek")
+        workers_val = st.segmented_control(
+            "Eşzamanlı işçi sayısı",
+            options=[2, 3],
+            default=int(
+                st.session_state.get("workers_pref", DEFAULT_WORKERS) or DEFAULT_WORKERS
             ),
-        ):
-            st.session_state["show_drive_merge_dialog"] = True
-            st.session_state.pop("drive_merge_plan", None)
-            st.session_state.pop("drive_merge_result", None)
-            st.session_state.pop("drive_merge_scan_error", None)
-            st.rerun()
+            format_func=lambda v: f"{v} işçi",
+            key="workers",
+            on_change=_sync_pref,
+            args=("workers", "workers_pref", DEFAULT_WORKERS),
+            required=True,
+            width="stretch",
+        )
+        workers = int(
+            workers_val
+            or st.session_state.get("workers_pref", DEFAULT_WORKERS)
+            or DEFAULT_WORKERS
+        )
 
-        # ── AYLIK HARCAMA SAYACINI SIFIRLA BUTONU ──
+        if uploaded_pdf_hashes:
+            for idx_c, (fname, fhash, ccount) in enumerate(uploaded_pdf_hashes):
+                st.caption(f"**{fname}**: {ccount} sayfa önbellekte")
+                if st.button(
+                    f"Önbelleği sıfırla ({fname[:18]}…)" if len(fname) > 20 else f"Önbelleği sıfırla ({fname})",
+                    key=f"sb_reset_cache_{idx_c}_{fhash[:8]}",
+                    icon=":material/restart_alt:",
+                    width="stretch",
+                ):
+                    removed = clear_file_cache(fhash)
+                    st.session_state["cache_reset_notice"] = (
+                        f"{fname}: {removed} sayfa önbellekten silindi."
+                    )
+                    st.rerun()
+        else:
+            st.caption("Seçili PDF için önbellekte sayfa kaydı yok.")
+
+        st.divider()
+
+        # 3. Akıllı Özellikler
+        st.markdown("### Akıllı Özellikler")
+        gemini_enabled = st.toggle(
+            "Gemini Künye & İsimlendirme",
+            value=bool(st.session_state.get("gemini_enabled_pref", True)),
+            key="gemini_enabled",
+            on_change=_sync_pref,
+            args=("gemini_enabled", "gemini_enabled_pref", True),
+        )
+        use_preprocessing = st.toggle(
+            "OpenCV İyileştirme",
+            value=bool(st.session_state.get("use_preprocessing_pref", True)),
+            key="use_preprocessing",
+            on_change=_sync_pref,
+            args=("use_preprocessing", "use_preprocessing_pref", True),
+        )
+        use_cache = st.toggle(
+            "SQLite Devam Etme",
+            value=bool(st.session_state.get("use_cache_pref", True)),
+            key="use_cache",
+            on_change=_sync_pref,
+            args=("use_cache", "use_cache_pref", True),
+        )
+        use_serlevha = st.toggle(
+            "Serlevha Temizleyici",
+            value=bool(st.session_state.get("use_serlevha_pref", True)),
+            key="use_serlevha",
+            on_change=_sync_pref,
+            args=("use_serlevha", "use_serlevha_pref", True),
+        )
+        use_fihrist = st.toggle(
+            "Otomatik Fihrist + NotebookLM",
+            value=bool(st.session_state.get("use_fihrist_pref", True)),
+            key="use_fihrist",
+            on_change=_sync_pref,
+            args=("use_fihrist", "use_fihrist_pref", True),
+        )
+
+        st.divider()
+
+        # 4. Google Drive & API Ayarları
+        st.markdown("### Google Drive & API Ayarları")
+
+        if drive_mgr.connected:
+            folder_label = drive_mgr.folder_name or drive_mgr.folder_id
+            account_line = (
+                f"<br>Hesap: <strong>{_esc(drive_mgr.user_email)}</strong>"
+                if drive_mgr.user_email
+                else ""
+            )
+            st.html(
+                '<div class="ik-sb-status ik-sb-status-ok">'
+                f"<strong>Google Drive Bağlı (Ortak Arşiv)</strong><br>"
+                f"Klasör: <strong>{_esc(folder_label)}</strong>"
+                f"{account_line}"
+                "</div>"
+            )
+        else:
+            st.html(
+                '<div class="ik-sb-status ik-sb-status-warn">'
+                f"<strong>Google Drive Bağlı Değil</strong><br>{_esc(drive_mgr.error)}"
+                "</div>"
+            )
+
+        gemini_status_txt = (
+            f"Aktif ({mask_api_key(gemini_key)} · {gemini_source})"
+            if gemini_key
+            else "Tanımlı değil"
+        )
+        st.caption(f"Gemini Künye API: {gemini_status_txt}")
+        gemini_input = st.text_input(
+            "Kendi Gemini API Anahtarınız (opsiyonel)",
+            value=str(st.session_state.get("gemini_api_key_override", "") or ""),
+            type="password",
+            key="sb_gemini_input",
+            placeholder="AIza... (yalnızca bu oturumda)",
+            help="Boş bırakırsanız ortak Gemini künye anahtarı kullanılır. Girdiğiniz anahtar yalnızca kendi oturumunuzda kalır.",
+        )
         if st.button(
-            "🔄 Aylık Harcama Sayacını Sıfırla",
-            use_container_width=True,
-            key="reset_monthly_quota_btn",
-            help="kullanim_kotasi.json içindeki bu aya ait harcanan tutarı ve OCR sayfa sayacını sıfırlar.",
+            "Oturum Gemini Anahtarını Uygula",
+            key="sb_apply_gemini_btn",
+            icon=":material/check:",
+            width="stretch",
         ):
-            quota_guard.reset_monthly_usage()
-            st.toast("Aylık harcama sayacı sıfırlandı ($0.0000).", icon="🔄")
+            val = gemini_input.strip()
+            if val:
+                st.session_state["gemini_api_key_override"] = val
+                st.toast("Kişisel Gemini anahtarı bu oturum için etkinleştirildi.", icon=":material/check:")
+            else:
+                st.session_state.pop("gemini_api_key_override", None)
+                st.toast("Ortak Gemini anahtarına dönüldü.", icon=":material/check:")
             st.rerun()
-
-        # ── HIZLI İSTATİSTİK KARTLARI ──
-        st.markdown(
-            "<div style='font-size:0.76rem;font-weight:700;color:#64748B;"
-            "text-transform:uppercase;letter-spacing:0.05em;margin-top:0.75rem;'>"
-            "Arşiv Özeti</div>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f"""
-            <div class="ilmi-stat-grid">
-                <div class="ilmi-stat-card">
-                    <span class="ilmi-stat-label">📚 Arşivlenen Kitap</span>
-                    <span class="ilmi-stat-value">{total_books:,}</span>
-                </div>
-                <div class="ilmi-stat-card">
-                    <span class="ilmi-stat-label">🏛️ Toplam Asır Klasörü</span>
-                    <span class="ilmi-stat-value">{total_centuries}</span>
-                </div>
-                <div class="ilmi-stat-card">
-                    <span class="ilmi-stat-label">🔄 Son Senkronizasyon</span>
-                    <span class="ilmi-stat-value" style="font-size:0.8rem;">{html.escape(last_sync_str)}</span>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
 
     return {
-        "gemini_api_key": st.session_state.get("cfg_gemini_key", ""),
-        "evren_api_keys": st.session_state.get("cfg_evren_keys", ""),
-        "baseer_gpu_url": st.session_state.get("cfg_baseer_url", ""),
-        "evren_credit_tracker": evren_credit_tracker,
-        "storage": storage,
-        "quota_guard": quota_guard,
-        "quota_status": quota_status,
-        "lookup": lookup,
-        "index_data": index_data,
-        "total_books": total_books,
+        "custom_range": custom_range,
+        "start_page": start_page,
+        "end_page": end_page,
+        "workers": workers,
+        "gemini_enabled": bool(gemini_enabled),
+        "use_preprocessing": bool(use_preprocessing),
+        "use_cache": bool(use_cache),
+        "use_serlevha": bool(use_serlevha),
+        "use_fihrist": bool(use_fihrist),
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SEKME 1: 📥 TOPLU DÖNÜŞTÜRME & ARŞİVLEME (TEKİL DÜZ MARKDOWN)
+# ANA EKRAN BİLEŞENLERİ
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _render_tab_batch_convert(
-    storage: StorageManager,
-    quota_guard: QuotaGuard,
-    lookup: DriveLookup,
-    converter: SmartConverter,
-    archiver: CenturyArchiver,
-    gemini_api_key: str,
-) -> None:
-    """Sekme 1: Sürükle-bırak alanı, temiz kuyruk yönetimi ve canlı ilerleme tablosu."""
-    pending_direct = st.session_state.get("pending_direct_archive")
-    if isinstance(pending_direct, dict):
-        _render_direct_archive_preview(pending_direct, archiver)
-        return
-
-    uploader_gen = int(st.session_state.get("uploader_reset_counter", 0))
-
-    uploaded_list = st.file_uploader(
-        "📥 Eser Dosyalarını Sürükleyin veya Seçin (Şamile .htm/.html, Word .docx/.doc, Dijital/Taranmış PDF, EPUB, TXT, ZIP — Tek veya 1.200+ Kitap)",
-        type=SUPPORTED_UPLOAD_TYPES,
-        accept_multiple_files=True,
-        key=f"main_file_uploader_{uploader_gen}",
+def render_hero() -> None:
+    st.html(
+        """
+        <div class="ik-hero">
+          <div class="ik-hero-content">
+            <div class="ik-hero-logo" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M4 5.5C4 4.67 4.67 4 5.5 4H10.2C11.19 4 12 4.81 12 5.8V20C11.5 19.5 10.8 19.2 10 19.2H5.5C4.67 19.2 4 18.53 4 17.7V5.5Z" stroke="#ECFDF5" stroke-width="1.7" stroke-linejoin="round"/>
+                <path d="M20 5.5C20 4.67 19.33 4 18.5 4H13.8C12.81 4 12 4.81 12 5.8V20C12.5 19.5 13.2 19.2 14 19.2H18.5C19.33 19.2 20 18.53 20 17.7V5.5Z" stroke="#A7F3D0" stroke-width="1.7" stroke-linejoin="round"/>
+                <path d="M7 8.5H9.5M7 11.5H9.5M14.5 8.5H17M14.5 11.5H17" stroke="#6EE7B7" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div>
+              <h1>İlmî Kütüphane · Akıllı Markdown Dönüştürücü</h1>
+              <p>PDF ve taranmış klasik eserlerinizi tek tıkla temiz, düzenli Markdown belgesine dönüştürün.</p>
+            </div>
+          </div>
+        </div>
+        """
     )
 
-    ordered_uploads: List[Any] = []
-    if uploaded_list or st.session_state.get("last_batch_summary"):
-        with st.container(border=True):
-            ctrl_c1, ctrl_c2 = st.columns([3.5, 1.3])
-            with ctrl_c1:
-                if uploaded_list:
-                    ext_counts = Counter(
-                        Path(u.name).suffix.lower() or "belge" for u in uploaded_list
-                    )
-                    ext_badges = " · ".join(
-                        f"`{ext}`: {cnt}"
-                        for ext, cnt in sorted(
-                            ext_counts.items(), key=lambda x: (-x[1], x[0])
-                        )
-                    )
-                    st.markdown(
-                        f"<div style='padding-top:0.2rem;font-size:0.88rem;color:#1B365D;'>"
-                        f"<strong>Seçili Yükleme Kuyruğu:</strong> {len(uploaded_list)} dosya &nbsp;|&nbsp; "
-                        f"<span style='color:#64748B;'>{ext_badges}</span><br>"
-                        f"<span style='font-size:0.78rem;color:#64748B;'>Her kitap 4 katmanlı arşiv yapısıyla (<code>Asır / Müellif / Kitap / المجلد 01.md</code>) kaydedilir.</span></div>",
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    st.markdown(
-                        "<div style='padding-top:0.35rem;font-size:0.85rem;color:#64748B;'>"
-                        "Önceki toplu dönüşüm özeti aşağıda listelenmektedir. Yeni işlem için dosya yükleyin.</div>",
-                        unsafe_allow_html=True,
-                    )
-            with ctrl_c2:
-                if st.button(
-                    "🗑️ Yükleme Listesini Temizle",
-                    use_container_width=True,
-                    key="clear_uploader_toolbar_btn",
-                ):
-                    _reset_upload_list_state()
-                    st.rerun()
 
-            if uploaded_list:
-                all_sorted = sorted(
-                    uploaded_list, key=lambda u: natural_sort_key(u.name)
-                )
-                distinct_exts = sorted(
-                    {Path(u.name).suffix.lower() or "belge" for u in all_sorted}
-                )
-                if len(distinct_exts) > 1:
-                    selected_exts = st.multiselect(
-                        "🎯 Karışık Uzantı Filtresi (Yalnızca seçili uzantılar işlenir)",
-                        options=distinct_exts,
-                        default=distinct_exts,
-                        key=f"ext_filter_ms_{uploader_gen}_{'_'.join(distinct_exts)}",
-                    )
-                    ordered_uploads = [
-                        u
-                        for u in all_sorted
-                        if (Path(u.name).suffix.lower() or "belge") in selected_exts
-                    ]
-                else:
-                    ordered_uploads = all_sorted
-
-                with st.expander(
-                    f"📋 Seçili Dosya Listesi ve Algılanan Formatlar ({len(ordered_uploads)} Dosya)",
-                    expanded=False,
-                ):
-                    file_rows = []
-                    for idx_f, u_item in enumerate(ordered_uploads[:200], start=1):
-                        raw_b = u_item.getvalue()
-                        size_kb = len(raw_b) / 1024.0
-                        file_rows.append(
-                            {
-                                "#": idx_f,
-                                "Dosya Adı": u_item.name,
-                                "Format": _describe_uploaded_file_type(
-                                    u_item.name, raw_b[:4096]
-                                ),
-                                "Boyut": (
-                                    f"{size_kb:.1f} KB"
-                                    if size_kb < 1024
-                                    else f"{size_kb / 1024.0:.2f} MB"
-                                ),
-                            }
-                        )
-                    st.dataframe(file_rows, use_container_width=True, hide_index=True)
-
-    if not ordered_uploads:
-        if summary := st.session_state.get("last_batch_summary"):
-            _render_batch_results_table(summary)
-        return
-
-    # ── TEK BİR PDF YÜKLENDİĞİNDE SAYFA ARALIĞI VE MOTOR SEÇENEĞİ ──
-    if (
-        len(ordered_uploads) == 1
-        and Path(ordered_uploads[0].name).suffix.lower() == ".pdf"
-    ):
-        _render_single_pdf_panel(
-            uploaded=ordered_uploads[0],
-            storage=storage,
-            quota_guard=quota_guard,
-            lookup=lookup,
-            converter=converter,
-            archiver=archiver,
-            gemini_api_key=gemini_api_key,
+def render_evren_connect_card() -> None:
+    """Oturumda EVREN anahtarı yoksa dosya yükleme kutusunun üstünde kişisel bağlantı kartı gösterir."""
+    with st.container(key="evren_connect_card"):
+        st.html(
+            """
+            <div class="ik-evren-connect-head">
+              <div class="ik-evren-connect-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M21 2L19 4M11.389 11.611C12.393 12.615 12.393 14.243 11.389 15.247C10.385 16.251 8.757 16.251 7.753 15.247C6.749 14.243 6.749 12.615 7.753 11.611C8.757 10.607 10.385 10.607 11.389 11.611ZM11.389 11.611L15.5 7.5M15.5 7.5L18.5 10.5L22 7L19 4M15.5 7.5L19 4" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <div>
+                <div class="ik-evren-connect-title">🔑 Kendi EVREN API Anahtarınızla Bağlanın</div>
+                <div class="ik-evren-connect-sub">
+                  Herkes kendi ücretsiz EVREN kotasıyla OCR yapar; anahtarınız yalnızca bu oturumda tutulur ve sunucuya kaydedilmez.
+                </div>
+              </div>
+            </div>
+            """
         )
-        return
-
-    # ── TEK VEYA ÇOKLU (1..1200+) ESER DÖNÜŞTÜRME VE CANLI İLERLEME TABLOSU ──
-    snapshot = lookup.build_library_snapshot()
-    dup_count = 0
-    new_count = 0
-    for u in ordered_uploads:
-        chk = lookup.check_duplicate_before_conversion(
-            file_bytes=u.getvalue(),
-            filename=u.name,
-            snapshot=snapshot,
-        )
-        if chk["exists"]:
-            dup_count += 1
-        else:
-            new_count += 1
-
-    batch_ocr_engine = "gemini"
-    batch_evren_model = EVREN_DEFAULT_MODEL
-    batch_gemini_model = GEMINI_OCR_MODEL
-    batch_evren_workers = max(1, min(32, len(converter.evren_api_keys) * 2 or 1))
-    batch_baseer_workers = BASEER_DEFAULT_WORKERS
-    if any(Path(u.name).suffix.lower() == ".pdf" for u in ordered_uploads):
-        engine_labels = {
-            "cloud_turbo": CLOUD_TURBO_DESCRIPTION,
-            "baseer": "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
-            "evren": "🚀 EVREN Hızlı Paralel OCR (Kartsız)",
-            "dual": "⚖️ Çift Motorlu Mukabele (EVREN + Ücretsiz Gemini)",
-            "gemini": "☁️ Gemini 2.5 Flash / Flash-Lite Tier-1",
-        }
-        if converter.baseer_gpu_url:
-            engine_order = ["cloud_turbo", "baseer", "evren", "dual", "gemini"]
-        elif converter.evren_api_keys:
-            engine_order = ["cloud_turbo", "evren", "dual", "baseer", "gemini"]
-        else:
-            engine_order = ["cloud_turbo", "gemini", "evren", "dual", "baseer"]
-        be_c1, be_c2, be_c3 = st.columns([2.4, 1.2, 1.2])
-        with be_c1:
-            batch_ocr_engine = st.selectbox(
-                "Taranmış PDF'ler için OCR motoru",
-                options=engine_order,
-                format_func=lambda k: engine_labels.get(k, k),
-                key="batch_ocr_engine_select",
+        c_in, c_btn, c_help = st.columns([2.2, 0.85, 1.35], gap="small", vertical_alignment="center")
+        with c_in:
+            entered = st.text_input(
+                "EVREN API Anahtarı",
+                type="password",
+                key="evren_connect_input",
+                placeholder="EVREN API anahtarınızı yapıştırın (virgülle birden fazla olabilir)",
+                label_visibility="collapsed",
+                autocomplete="current-password",
             )
-        with be_c2:
-            if batch_ocr_engine in ("evren", "dual"):
-                batch_evren_model = st.selectbox(
-                    "EVREN modeli",
-                    options=list(EVREN_OCR_MODELS),
-                    index=0,
-                    key="batch_evren_model_select",
-                )
-            elif batch_ocr_engine == "gemini":
-                batch_gemini_model = st.selectbox(
-                    "Gemini modeli",
-                    options=list(GEMINI_OCR_MODELS),
-                    index=0,
-                    format_func=lambda m: (
-                        "⚡ gemini-2.5-flash (7/24 hızlı)"
-                        if m == GEMINI_FAST_OCR_MODEL
-                        else "☁️ gemini-2.5-flash (Tier-1)"
-                    ),
-                    key="batch_gemini_model_select",
-                )
-        with be_c3:
-            if batch_ocr_engine in ("evren", "dual"):
-                batch_evren_workers = int(
-                    st.select_slider(
-                        "EVREN Paralel Kanal",
-                        options=list(range(1, 33)),
-                        value=batch_evren_workers,
-                        key="batch_evren_workers_select",
-                        help="Varsayılan: EVREN anahtar sayısı × 2.",
-                    )
-                )
-            elif batch_ocr_engine == "baseer":
-                batch_baseer_workers = int(
-                    st.select_slider(
-                        "Baseer Paralel Kanal",
-                        options=list(range(1, 33)),
-                        value=BASEER_DEFAULT_WORKERS,
-                        key="batch_baseer_workers_select",
-                    )
-                )
-
-    if len(ordered_uploads) == 1:
-        act_col1, act_col2 = st.columns([2.6, 1.4])
-    else:
-        act_col1 = st.container()
-        act_col2 = None
-
-    with act_col1:
-        btn_text = (
-            f"🚀 Dönüştür ve Arşivle ({new_count} Yeni Kitap"
-            + (f" · {dup_count} Mevcut Atlanacak)" if dup_count else ")")
-            if new_count > 0
-            else f"✅ Tüm Seçili Eserler Arşivde Mevcut ({dup_count} Kitap — Özeti Göster)"
-        )
-        start_batch = st.button(
-            btn_text,
-            type="primary",
-            use_container_width=True,
-            key="run_batch_convert_and_archive_btn",
-        )
-
-    if act_col2 is not None:
-        with act_col2:
-            single_u = ordered_uploads[0]
+        with c_btn:
             if st.button(
-                "🔍 Mukabele Editöründe Aç",
-                use_container_width=True,
-                key="open_single_in_mukabele_btn",
-            ):
-                s_bytes = single_u.getvalue()
-                s_ext = Path(single_u.name).suffix.lower()
-                s_chk = lookup.check_duplicate_before_conversion(
-                    file_bytes=s_bytes, filename=single_u.name, snapshot=snapshot
-                )
-                conv = converter.convert_any_local(s_bytes, single_u.name)
-                _store_conversion_job(
-                    filename=single_u.name,
-                    file_ext=s_ext,
-                    source_bytes=s_bytes,
-                    sha256=s_chk.get("sha256", ""),
-                    result=conv,
-                )
-                st.toast(
-                    "Eser '🔍 Mukabele & OCR Kontrolü' sekmesine aktarıldı.", icon="✅"
-                )
-
-    if start_batch:
-        total_up = len(ordered_uploads)
-        # `.empty()` KULLANILMAZ (`removeChild` koruması)
-        local_prog = st.progress(
-            0.0,
-            text=f"⚡ Yerel dönüşüm başlatılıyor (0/{total_up})...",
-        )
-        drive_prog = (
-            st.progress(
-                0.0,
-                text="☁️ Yerel çeviri tamamlandığında 8 paralel kanalla Drive senkronizasyonu başlayacak...",
-            )
-            if (storage.is_drive_connected and total_up > 1 and new_count > 0)
-            else None
-        )
-        live_table_slot = st.empty()
-        drive_t0_ref = [0.0]
-
-        def _on_progress(cur_no: int, tot_no: int, book_title: str, msg: str) -> None:
-            local_prog.progress(
-                min(1.0, cur_no / max(1, tot_no)),
-                text=f"[{cur_no}/{tot_no}] {book_title} {msg}",
-            )
-
-        def _on_rows(current_rows: List[Dict[str, Any]]) -> None:
-            live_table_slot.dataframe(
-                _format_live_table_rows(current_rows, limit=150),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        def _on_drive_sync(done_f: int, tot_f: int, rel_path: str) -> None:
-            if drive_prog is None:
-                return
-            if drive_t0_ref[0] <= 0.0:
-                drive_t0_ref[0] = time.perf_counter()
-            rate_d = done_f / max(0.001, time.perf_counter() - drive_t0_ref[0])
-            drive_prog.progress(
-                min(1.0, done_f / max(1, tot_f)),
-                text=(
-                    f"☁️ Paralel Drive Senkronizasyonu (8 Kanal): [{done_f}/{tot_f} .md dosyası] • "
-                    f"{rate_d:.1f} dosya/sn — {Path(rel_path).name[:45]}"
-                ),
-            )
-
-        payload: List[Tuple[str, bytes]] = [
-            (u.name, u.getvalue()) for u in ordered_uploads
-        ]
-        batch_res = run_batch_convert_and_archive(
-            files=payload,
-            converter=converter,
-            archiver=archiver,
-            lookup=lookup,
-            quota_guard=quota_guard,
-            gemini_api_key=gemini_api_key,
-            progress_callback=_on_progress,
-            auto_sync_to_drive=storage.is_drive_connected,
-            drive_sync_workers=8,
-            drive_sync_progress_callback=_on_drive_sync,
-            row_callback=_on_rows,
-            ocr_engine=batch_ocr_engine,
-            evren_model=batch_evren_model,
-            evren_workers=batch_evren_workers,
-            gemini_model=batch_gemini_model,
-            gemini_workers=20,
-            baseer_url=converter.baseer_gpu_url,
-            baseer_model=BASEER_DEFAULT_MODEL,
-            baseer_workers=batch_baseer_workers,
-        )
-
-        local_prog.progress(
-            1.0,
-            text=(
-                f"✅ Tamamlandı ({batch_res.get('elapsed_local_sec', 0)} sn · "
-                f"{batch_res.get('books_per_sec', 0)} kitap/sn) — "
-                f"{batch_res['archived_count']} yeni eser tekil .md olarak arşivlendi, "
-                f"{batch_res['skipped_dup_count']} mevcut eser atlandı."
-            ),
-        )
-        if drive_prog is not None:
-            ds_res = batch_res.get("drive_sync_result")
-            if isinstance(ds_res, dict):
-                drive_prog.progress(
-                    1.0,
-                    text=(
-                        f"✅ Drive 8-Kanal Senkronizasyonu Tamamlandı: "
-                        f"{ds_res['uploaded_files']} .md dosyası yüklendi ({ds_res['elapsed_sec']} sn · "
-                        f"{ds_res['files_per_sec']} dosya/sn)."
-                    ),
-                )
-            else:
-                drive_prog.progress(1.0, text="✅ Drive senkronizasyonu tamamlandı.")
-
-        live_table_slot.dataframe(
-            _format_live_table_rows(batch_res["rows"], limit=2000),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.session_state["last_batch_summary"] = batch_res
-        st.session_state["mukabele_pending_queue"] = batch_res["suspicious_queue"]
-        if batch_res["suspicious_queue"]:
-            _activate_pending_mukabele_item(0)
-
-    elif st.session_state.get("last_batch_summary"):
-        _render_batch_results_table(st.session_state["last_batch_summary"])
-
-
-def _render_single_pdf_panel(
-    uploaded: Any,
-    storage: StorageManager,
-    quota_guard: QuotaGuard,
-    lookup: DriveLookup,
-    converter: SmartConverter,
-    archiver: CenturyArchiver,
-    gemini_api_key: str,
-) -> None:
-    """Tek bir PDF yüklendiğinde tek kartta motor ve sayfa aralığı seçimi sunar."""
-    file_bytes = uploaded.getvalue()
-    filename = uploaded.name
-    dup_check = lookup.check_duplicate_before_conversion(
-        file_bytes=file_bytes, filename=filename
-    )
-
-    if dup_check.get("exists", False) and dup_check.get("match"):
-        matched_book = dup_check.get("match", {}).get("book")
-        matched_vol = dup_check.get("match", {}).get("volume")
-        with st.container(border=True):
-            st.markdown(
-                f"<span class='ilmi-badge ilmi-badge-green'>✓ Kütüphanede Mevcut (0 Kota)</span> "
-                f"&nbsp; **{html.escape(build_bilingual_title_prefix(matched_book))}**",
-                unsafe_allow_html=True,
-            )
-            _render_catalog_book_card(
-                storage=storage,
-                lookup=lookup,
-                book=matched_book,
-                vol=matched_vol,
-                key_prefix=f"pdf_dup_{dup_check['sha256'][:8]}",
-            )
-        return
-
-    cache_key = f"pdf_analysis_{dup_check.get('sha256', '')}"
-    if cache_key not in st.session_state:
-        st.session_state[cache_key] = analyze_pdf(file_bytes)
-    analysis = st.session_state.get(cache_key)
-    total_pages = int(analysis.get("total_pages", 0)) if analysis else 0
-    if total_pages == 0:
-        st.error("PDF dosyasında okunabilir sayfa bulunamadı.")
-        return
-
-    with st.container(border=True):
-        pdf_type_badge = (
-            "<span class='ilmi-badge ilmi-badge-gold'>📷 Taranmış PDF (Cloud OCR Önerilir)</span>"
-            if analysis.get("is_scanned", False)
-            else "<span class='ilmi-badge ilmi-badge-green'>📄 Dijital Metin PDF (0 Kota Yerel)</span>"
-        )
-        st.markdown(
-            f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:0.65rem;'>"
-            f"<strong style='color:#1B365D;'>📄 {html.escape(filename)} ({total_pages} Sayfa)</strong>"
-            f"{pdf_type_badge}</div>",
-            unsafe_allow_html=True,
-        )
-
-        pc1, pc2, pc3 = st.columns([2.7, 1.0, 1.0])
-        mode_opts = [
-            CLOUD_TURBO_DESCRIPTION,
-            "⚡ Yerel Dijital Dönüştürücü (0 Kota)",
-            "☁️ Gemini 2.5 Flash Tier-1 Paralel OCR (Ücretli · 20 Kanal)",
-            "⚡ Gemini 2.5 Flash-Lite (7/24 Hızlı · 20 Kanal)",
-            "🚀 EVREN Hızlı Paralel OCR (dots-ocr / deepseek-v4.1-flash - Kartsız)",
-            "⚖️ Çift Motorlu Mukabele Modu (EVREN + Gemini)",
-            "🚀 Baseer Ultra GPU OCR (Colab L4/A100 - 32 Kanal)",
-        ]
-        engine_map = {
-            mode_opts[0]: "cloud_turbo",
-            mode_opts[1]: "local",
-            mode_opts[2]: "gemini",
-            mode_opts[3]: "gemini",
-            mode_opts[4]: "evren",
-            mode_opts[5]: "dual",
-            mode_opts[6]: "baseer",
-        }
-        gemini_model = GEMINI_OCR_MODEL
-        default_engine_idx = 0
-        if analysis.get("is_scanned", False):
-            if converter.baseer_gpu_url:
-                default_engine_idx = 6
-            elif converter.evren_api_keys:
-                default_engine_idx = 4
-            else:
-                default_engine_idx = 1
-        with pc1:
-            chosen_engine = st.selectbox(
-                "Dönüştürme Motoru",
-                options=mode_opts,
-                index=default_engine_idx,
-                key=f"pdf_engine_select_{dup_check.get('sha256', '')[:10]}",
-            )
-        # Motor seçimine göre Gemini modelini belirle
-        if chosen_engine == mode_opts[0]:  # cloud_turbo (Flash-Lite)
-            gemini_model = GEMINI_FAST_OCR_MODEL
-        elif chosen_engine == mode_opts[2]:  # Gemini Tier-1 (Flash)
-            gemini_model = GEMINI_OCR_MODEL
-        elif chosen_engine == mode_opts[3]:  # Gemini Flash-Lite
-            gemini_model = GEMINI_FAST_OCR_MODEL
-        else:
-            gemini_model = GEMINI_OCR_MODEL
-        with pc2:
-            start_page = int(
-                st.number_input(
-                    "Başlangıç Sayfası", min_value=1, max_value=total_pages, value=1
-                )
-            )
-        with pc3:
-            end_page = int(
-                st.number_input(
-                    "Bitiş Sayfası",
-                    min_value=start_page,
-                    max_value=total_pages,
-                    value=total_pages,
-                )
-            )
-
-        engine_key = engine_map.get(chosen_engine, "local")
-        use_ocr = engine_key != "local"
-        sel_pages = end_page - start_page + 1
-
-        evren_model = EVREN_DEFAULT_MODEL
-        evren_key_count = len(converter.evren_api_keys)
-        evren_workers = max(1, min(32, evren_key_count * 2 or 1))
-        baseer_workers = BASEER_DEFAULT_WORKERS
-        baseer_model = BASEER_DEFAULT_MODEL
-        if engine_key in ("evren", "dual"):
-            evren_worker_options = list(range(1, 33))
-            evren_default_workers = max(1, min(32, evren_key_count * 2 or 1))
-            em1, em2, em3 = st.columns([1.5, 1.1, 1.6])
-            with em1:
-                evren_model = st.selectbox(
-                    "EVREN OCR Modeli",
-                    options=list(EVREN_OCR_MODELS),
-                    index=0,
-                    key=f"evren_model_{dup_check['sha256'][:10]}",
-                    help="dots-ocr varsayılan (belge OCR modeli); deepseek-v4.1-flash seçenekli.",
-                )
-            with em2:
-                evren_workers = int(
-                    st.select_slider(
-                        "EVREN Paralel Kanal",
-                        options=evren_worker_options,
-                        value=evren_default_workers,
-                        key=f"evren_workers_{dup_check.get('sha256', '')[:10]}_{evren_key_count}",
-                        help="Varsayılan: EVREN anahtar sayısı × 2.",
-                    )
-                )
-            with em3:
-                st.caption(
-                    f"🔑 EVREN {len(converter.evren_api_keys)} anahtar · Gemini {len(converter.gemini_api_keys)} anahtar"
-                    + (" (yedek)" if engine_key == "evren" else " (2. motor)")
-                    + " · metin düzeltilmeden okunur, okunamayan yere `[?]` konur."
-                )
-        elif engine_key == "baseer":
-            bs1, bs2 = st.columns([1.6, 2.4])
-            with bs1:
-                baseer_workers = int(
-                    st.select_slider(
-                        "Baseer Paralel Kanal",
-                        options=list(range(1, 33)),
-                        value=BASEER_DEFAULT_WORKERS,
-                        key=f"baseer_workers_{dup_check.get('sha256', '')[:10]}",
-                        help="Colab L4/A100 için 1-32 arası kanal; varsayılan 20.",
-                    )
-                )
-            with bs2:
-                if converter.baseer_gpu_url:
-                    st.caption(
-                        f"🛰️ Baseer GPU: `{converter.baseer_gpu_url}` · model: `{baseer_model}` "
-                        "· harici OpenAI uyumlu uç, 32 kanala kadar paralel."
-                    )
-                else:
-                    st.warning(
-                        "Baseer GPU URL tanımlı değil. Sol menüdeki **Baseer GPU URL** "
-                        "kutusuna Colab L4/A100 adresini girin."
-                    )
-        elif engine_key == "gemini":
-            st.caption(
-                f"☁️ Seçili Gemini modeli: `{gemini_model}`"
-                + (" — 7/24 hızlı, düşük gecikmeli OCR." if gemini_model == GEMINI_FAST_OCR_MODEL else "")
-            )
-
-        use_ckpt = True
-        if use_ocr:
-            ckpt_info = converter.get_engine_checkpoint_summary(
-                pdf_bytes=file_bytes,
-                start_page=start_page,
-                end_page=end_page,
-                engine_key=engine_key,
-            )
-            if ckpt_info["has_checkpoint"]:
-                ck_c1, ck_c2 = st.columns([3.4, 1.1])
-                with ck_c1:
-                    use_ckpt = st.checkbox(
-                        f"💾 Yarım kalan kayıttan devam et ({ckpt_info['detail']} / {sel_pages} sayfa diskte hazır — kaldığı sayfadan başlar)",
-                        value=True,
-                        key=f"use_ocr_ckpt_{dup_check['sha256'][:10]}",
-                    )
-                with ck_c2:
-                    if st.button(
-                        "🗑️ Kaydı Sıfırla",
-                        use_container_width=True,
-                        key=f"clr_ocr_ckpt_{dup_check['sha256'][:10]}",
-                    ):
-                        converter.clear_ocr_checkpoint(file_bytes)
-                        st.rerun()
-
-        b_col1, b_col2 = st.columns(2)
-        with b_col1:
-            run_mukabele = st.button(
-                f"🔍 Dönüştür ve Mukabele Editöründe Aç ({sel_pages} Sayfa)",
+                "Bağlan",
+                key="evren_connect_btn",
                 type="primary",
-                use_container_width=True,
-            )
-        with b_col2:
-            run_direct = st.button(
-                f"🚀 Dönüştür ve Doğrudan Arşivle ({sel_pages} Sayfa)",
-                use_container_width=True,
-            )
-
-        def _queue_direct_archive(converted: Dict[str, Any]) -> None:
-            """Doğrudan arşiv öncesinde AI künye doğrulamasını çalıştırıp önizlemeye aktarır."""
-            with st.spinner(
-                "🤖 EVREN deepseek-v4.1-flash ile müellif ve Hicrî vefat yılı doğrulanıyor "
-                "(yedek: Gemini 2.5 Flash)..."
+                icon=":material/login:",
+                width="stretch",
             ):
-                verified_meta = _verify_metadata_for_pages(
-                    filename=filename,
-                    pages=converted["pages"],
-                    evren_api_keys=converter.evren_api_keys,
-                    gemini_api_key=converter.gemini_api_key,
+                parsed = parse_api_keys(entered)
+                if not parsed:
+                    st.warning("Lütfen geçerli bir EVREN API anahtarı girin.")
+                else:
+                    st.session_state["user_evren_api_key"] = entered.strip()
+                    st.session_state["evren_manual_disconnect"] = False
+                    st.toast("EVREN API anahtarınız bağlandı (kişisel kota).", icon=":material/check_circle:")
+                    st.rerun()
+        with c_help:
+            with st.popover("Nasıl ücretsiz anahtar alınır?", icon=":material/help:", width="stretch"):
+                st.markdown(
+                    """
+                    **3 adımda ücretsiz EVREN OCR anahtarı:**
+                    1. [evren-llmapi.ssyz.org.tr](https://evren-llmapi.ssyz.org.tr) adresinden ücretsiz hesabınızı oluşturun.
+                    2. Kullanıcı panelindeki **API Anahtarları** bölümünden yeni bir anahtar üretin.
+                    3. Anahtarı soldaki kutuya yapıştırıp **Bağlan** butonuna basın *(anahtar sunucuya kaydedilmez, yalnızca kendi oturumunuzda kalır)*.
+                    """
                 )
-            st.session_state["pending_direct_archive"] = {
-                "filename": filename,
-                "pages": converted["pages"],
-                "method": converted["method"],
-                "sha256": dup_check["sha256"],
-                "metadata": verified_meta,
-                "meta_version": 0,
-                "evren_api_keys": converter.evren_api_keys,
-                "gemini_api_key": converter.gemini_api_key,
-            }
-            st.rerun()
 
-        if run_mukabele or run_direct:
-            if not use_ocr:
-                result = converter.convert_digital_pdf_local(
-                    pdf_bytes=file_bytes, start_page=start_page, end_page=end_page
+
+def render_upload_and_precheck(
+    drive_mgr: DriveManager,
+) -> Tuple[List[Any], Dict[str, Dict[str, Any]], List[Tuple[str, str, int]]]:
+    """Dosya yükleme kutusunu ve PDF için otomatik Google Drive mükerrer ön kontrolünü render eder."""
+    uploaded_files: List[Any] = []
+    pdf_duplicates: Dict[str, Dict[str, Any]] = {}
+    uploaded_pdf_hashes: List[Tuple[str, str, int]] = []
+    forced_hashes: set[str] = set(st.session_state.get("drive_force_reconvert") or [])
+
+    with st.container(key="upload_card"):
+        uploader_key = f"file_uploader_{int(st.session_state.get('uploader_round', 0) or 0)}"
+        result = st.file_uploader(
+            "Belgeleri yükle",
+            type=UPLOAD_TYPES,
+            accept_multiple_files=True,
+            key=uploader_key,
+            label_visibility="collapsed",
+            help="PDF, görsel veya belge yükleyin. Çoklu dosya desteklenir.",
+        )
+        uploaded_files = list(result or [])
+
+        if uploaded_files:
+            rows: List[str] = []
+            total_size = 0
+            for uploaded in uploaded_files:
+                ext = Path(uploaded.name).suffix.lower()
+                data = uploaded.getvalue()
+                size = int(getattr(uploaded, "size", 0) or 0) or len(data)
+                total_size += size
+                type_label = _file_type_label(ext)
+
+                if ext == ".pdf":
+                    pages = get_page_count(data, uploaded.name)
+                    page_text = f"{pages if pages > 0 else '—'} sayfa"
+                    pdf_sha256, pdf_md5 = _get_or_compute_pdf_hashes(uploaded, data)
+
+                    cached_count = get_cached_page_count(pdf_sha256)
+                    if cached_count > 0:
+                        uploaded_pdf_hashes.append((uploaded.name, pdf_sha256, cached_count))
+                        page_text += f" · {cached_count} sayfa önbellekte"
+
+                    # OCR başlamadan önce otomatik Google Drive mükerrer kontrolü
+                    if drive_mgr.connected:
+                        with st.spinner("Google Drive arşivi kontrol ediliyor…"):
+                            dup_info = _run_drive_precheck_for_pdf(
+                                drive_mgr, uploaded.name, data, pdf_sha256, pdf_md5
+                            )
+                    else:
+                        dup_info = {"found": False, "pdf_sha256": pdf_sha256, "pdf_md5": pdf_md5}
+
+                    if dup_info.get("found") and pdf_sha256 not in forced_hashes:
+                        pdf_duplicates[pdf_sha256] = {
+                            **dup_info,
+                            "uploaded_name": uploaded.name,
+                        }
+                        pill = "Drive'da Mevcut"
+                        pill_cls = "ik-file-pill ik-file-pill-drive"
+                    else:
+                        pill = "PDF · Oto Drive" if drive_mgr.connected else "PDF · OCR"
+                        pill_cls = "ik-file-pill"
+                elif ext in SUPPORTED_IMAGE_EXTENSIONS:
+                    pages = get_page_count(data, uploaded.name)
+                    page_text = f"{pages} sayfa"
+                    pill = "Görsel · OCR"
+                    pill_cls = "ik-file-pill"
+                else:
+                    page_text = "Yerel belge"
+                    pill = "Yerel"
+                    pill_cls = "ik-file-pill ik-file-pill-local"
+
+                rows.append(
+                    '<div class="ik-file-row">'
+                    f'<div class="ik-file-type">{_esc(type_label)}</div>'
+                    '<div class="ik-file-meta">'
+                    f'<div class="ik-file-name" title="{_esc(uploaded.name)}">{_esc(uploaded.name)}</div>'
+                    f'<div class="ik-file-sub">{_esc(page_text)} · {_esc(format_bytes(size))}</div>'
+                    "</div>"
+                    f'<span class="{pill_cls}">{_esc(pill)}</span>'
+                    "</div>"
                 )
-                if run_mukabele:
-                    _store_conversion_job(
-                        filename=filename,
-                        file_ext=".pdf",
-                        source_bytes=file_bytes,
-                        sha256=dup_check["sha256"],
-                        result=result,
-                    )
-                    st.toast(
-                        "Dijital PDF dönüştürüldü. '🔍 Mukabele & OCR Kontrolü' sekmesine geçebilirsiniz.",
-                        icon="✅",
+
+            st.html(
+                '<div class="ik-file-list-head">Seçilen dosyalar '
+                f"<span>{len(uploaded_files)} dosya · {_esc(format_bytes(total_size))}</span></div>"
+                f'<div class="ik-file-list">{"".join(rows)}</div>'
+            )
+
+    # Eğer Drive'da aynısı bulunan PDF varsa şık zümrüt bilgi kartını göster
+    if pdf_duplicates:
+        for idx_d, (pdf_sha, dup) in enumerate(pdf_duplicates.items()):
+            _render_drive_duplicate_card(idx_d, pdf_sha, dup, drive_mgr)
+
+    return uploaded_files, pdf_duplicates, uploaded_pdf_hashes
+
+
+def _render_drive_duplicate_card(
+    idx: int,
+    pdf_sha256: str,
+    dup: Dict[str, Any],
+    drive_mgr: DriveManager,
+) -> None:
+    drive_file_name = str(dup.get("file_name") or "Mevcut Dosya.md")
+    drive_file_id = str(dup.get("file_id") or "")
+    web_link = str(dup.get("web_view_link") or "")
+    uploaded_name = str(dup.get("uploaded_name") or "")
+    match_label = _match_reason_label(str(dup.get("match_reason") or ""))
+    is_md = bool(dup.get("is_markdown", True))
+
+    with st.container(key=f"drive_dup_card_{idx}"):
+        st.html(
+            f"""
+            <div class="ik-dup-head">
+              <div class="ik-dup-icon" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M20 6L9 17L4 12" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <div>
+                <div class="ik-dup-title">✅ Bu PDF daha önce çevrilmiş ve Google Drive arşivinde mevcut!</div>
+                <div class="ik-dup-sub">
+                  <strong>{_esc(uploaded_name)}</strong> için OCR çevirisi otomatik olarak durduruldu.
+                  Aşağıdan Drive dosyasını doğrudan açabilir veya Markdown çıktısını indirebilirsiniz.
+                </div>
+              </div>
+            </div>
+            <div class="ik-dup-file-box">
+              <div class="ik-dup-file-name">{_esc(drive_file_name)}</div>
+              <span class="ik-dup-match-tag">Eşleşme: {_esc(match_label)}</span>
+            </div>
+            """
+        )
+
+        btn_cols = st.columns([1.2, 1.35, 1.05], gap="small")
+        with btn_cols[0]:
+            if web_link:
+                st.link_button(
+                    "Google Drive'da Aç",
+                    url=web_link,
+                    icon=":material/open_in_new:",
+                    width="stretch",
+                )
+        with btn_cols[1]:
+            if drive_file_id and is_md:
+                dl_bytes, dl_err = _get_cached_drive_download(drive_mgr, drive_file_id)
+                if dl_bytes is not None and not dl_err:
+                    st.download_button(
+                        "Drive'dan Markdown İndir",
+                        data=dl_bytes,
+                        file_name=drive_file_name
+                        if drive_file_name.lower().endswith(".md")
+                        else f"{Path(drive_file_name).stem}.md",
+                        mime="text/markdown; charset=utf-8",
+                        key=f"drive_dup_dl_{idx}_{pdf_sha256[:8]}",
+                        icon=":material/download:",
+                        type="primary",
+                        width="stretch",
                     )
                 else:
-                    _queue_direct_archive(result)
-            else:
-                if engine_key == "gemini":
-                    if not quota_guard.is_quota_available():
-                        st.error("Cloud OCR bütçe kilidi aktif ($0.50 altı).")
-                        return
-                    if not converter.gemini_api_keys:
-                        st.error(
-                            "Sol menüdeki '⚙️ Sistem ve Bulut Bağlantıları -> API & Bütçe' sekmesinden Gemini API anahtarını girin."
-                        )
-                        return
-                elif engine_key == "evren":
-                    if not converter.evren_api_keys and not converter.gemini_api_keys:
-                        st.error(
-                            "EVREN OCR için 'API & Bütçe' sekmesine en az bir EVREN (veya yedek Gemini) anahtarı girin."
-                        )
-                        return
-                elif engine_key == "baseer":
-                    if not converter.baseer_gpu_url:
-                        st.error(
-                            "Baseer GPU OCR için sol menüdeki 'Baseer GPU URL' kutusuna "
-                            "Colab L4/A100 OpenAI uyumlu adresini girin."
-                        )
-                        return
-                else:
-                    if not converter.evren_api_keys or not converter.gemini_api_keys:
-                        st.error(
-                            "Çift motorlu mukabele için 'API & Bütçe' sekmesine hem EVREN hem (ücretsiz) Gemini anahtarı girin."
-                        )
-                        return
+                    st.caption(f"İndirme hazırlanamadı: {dl_err}")
+            elif drive_file_id:
+                dl_bytes, dl_err = _get_cached_drive_download(drive_mgr, drive_file_id)
+                if dl_bytes is not None and not dl_err:
+                    st.download_button(
+                        "Drive'daki Dosyayı İndir",
+                        data=dl_bytes,
+                        file_name=drive_file_name,
+                        key=f"drive_dup_dl_raw_{idx}_{pdf_sha256[:8]}",
+                        icon=":material/download:",
+                        type="primary",
+                        width="stretch",
+                    )
+        with btn_cols[2]:
+            if st.button(
+                "Yine de Yeniden Çevir",
+                key=f"drive_dup_force_{idx}_{pdf_sha256[:8]}",
+                icon=":material/refresh:",
+                width="stretch",
+                help="Bu PDF'i Drive eşleşmesine rağmen yeniden OCR'dan geçirir.",
+            ):
+                forced = set(st.session_state.get("drive_force_reconvert") or [])
+                forced.add(pdf_sha256)
+                st.session_state["drive_force_reconvert"] = list(forced)
+                st.rerun()
 
-                engine_title = {
-                    "gemini": (
-                        f"⚡ {gemini_model} Paralel OCR (20 Kanal · 32'li Grup)"
-                    ),
-                    "evren": f"🚀 EVREN {evren_model} ({evren_workers} Kanal)",
-                    "dual": f"⚖️ Çift Motor (EVREN {evren_model} + Gemini ücretsiz)",
-                    "baseer": f"🚀 Baseer Ultra GPU OCR ({baseer_workers} Kanal)",
-                    "cloud_turbo": "⚡ Google Cloud Kredili Turbo OCR (20 Kanal)",
-                }.get(engine_key, engine_key)
-                ocr_prog = st.progress(
-                    0.0,
-                    text=f"{engine_title} · 150 DPI Gri-JPEG q=80: 0 / {sel_pages} sayfa...",
+
+def render_live_console(total_pages: int) -> Dict[str, Any]:
+    with st.container(key="live_console"):
+        st.html(
+            '<div class="ik-console-head">'
+            '<div class="ik-console-title">Dönüşüm ilerlemesi</div>'
+            '<span class="ik-console-live"><span class="ik-live-dot"></span>EVREN OCR</span>'
+            "</div>"
+        )
+        status_ph = st.empty()
+        status_ph.markdown("Dönüşüm hazırlanıyor…")
+        progress_ph = st.empty()
+        progress_ph.progress(0.0, text=f"0 / {max(1, total_pages)} sayfa")
+
+        metric_cols = st.columns(5, gap="small")
+        with metric_cols[0]:
+            with st.container(key="metric_pages"):
+                m_pages = st.empty()
+                m_pages.metric("İşlenen sayfa", f"0 / {total_pages}")
+        with metric_cols[1]:
+            with st.container(key="metric_speed"):
+                m_speed = st.empty()
+                m_speed.metric("Hız", "0,0 sayfa/dk")
+        with metric_cols[2]:
+            with st.container(key="metric_eta"):
+                m_eta = st.empty()
+                m_eta.metric("Kalan süre", "—")
+        with metric_cols[3]:
+            with st.container(key="metric_fixed"):
+                m_fixed = st.empty()
+                m_fixed.metric("Düzeltme", "0")
+        with metric_cols[4]:
+            with st.container(key="metric_cache"):
+                m_cache = st.empty()
+                m_cache.metric("Önbellek", "0")
+
+        with st.expander(
+            "Canlı Arapça sayfa önizlemesi",
+            expanded=False,
+            key="live_preview_expander",
+            icon=":material/translate:",
+        ):
+            with st.container(key="arabic_preview_box"):
+                preview_ph = st.empty()
+                preview_ph.markdown(
+                    "_Sayfalar okundukça Arapça metin önizlemesi burada görünür._"
                 )
-                diag_slot = st.empty()
-                err_slot = st.empty()
-                event_slot = st.empty()
-                diag_slot.markdown(
-                    "<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
-                    "⚡ Hız: 0.0 sayfa/sn &nbsp;|&nbsp; Ort. API yanıtı: -- sn &nbsp;|&nbsp; 429 Bekleme: 0 kez &nbsp;|&nbsp; Checkpoint: Aktif (Her 16-32 sayfada kayıt)"
-                    "</div>",
-                    unsafe_allow_html=True,
+
+    return {
+        "status": status_ph,
+        "progress": progress_ph,
+        "pages": m_pages,
+        "speed": m_speed,
+        "eta": m_eta,
+        "fixed": m_fixed,
+        "cache": m_cache,
+        "preview": preview_ph,
+    }
+
+
+def execute_conversion(
+    prepared: List[Dict[str, Any]],
+    evren_keys: List[str],
+    gemini_key: str,
+    gemini_enabled: bool,
+    custom_range: bool,
+    start_page: int,
+    end_page: Optional[int],
+    workers: int,
+    console: Dict[str, Any],
+    drive_mgr: DriveManager,
+    use_preprocessing: bool = True,
+    use_cache: bool = True,
+    use_serlevha: bool = True,
+    use_fihrist: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    total_overall = sum(int(item.get("effective_pages", 1)) for item in prepared) or 1
+    pages_before = 0
+    fixed_before = 0
+    cache_before = 0
+    t_all = time.perf_counter()
+    last_preview = ""
+    fatal = False
+
+    converter: Optional[EvrenOCRConverter] = None
+    if evren_keys:
+        converter = EvrenOCRConverter(
+            api_keys=evren_keys,
+            dpi=DEFAULT_DPI,
+            jpeg_quality=DEFAULT_JPEG_QUALITY,
+            max_workers=workers,
+            use_preprocessing=bool(use_preprocessing),
+            use_cache=bool(use_cache),
+        )
+
+    def update(
+        done_overall: int,
+        fixed_overall: int,
+        status_text: str,
+        preview_text: Optional[str] = None,
+        cache_overall: int = 0,
+    ) -> None:
+        done_clamped = max(0, min(total_overall, int(done_overall)))
+        frac = done_clamped / total_overall
+        console["progress"].progress(
+            frac,
+            text=f"{done_clamped} / {total_overall} sayfa · %{int(round(frac * 100))}",
+        )
+        elapsed = max(0.001, time.perf_counter() - t_all)
+        if done_clamped > 0:
+            speed = done_clamped / elapsed * 60.0
+            remaining = max(0, total_overall - done_clamped)
+            eta_text = (
+                _format_duration(remaining / (done_clamped / elapsed))
+                if remaining > 0
+                else "0 sn"
+            )
+            speed_text = f"{speed:.1f}".replace(".", ",") + " sayfa/dk"
+        else:
+            speed_text = "0,0 sayfa/dk"
+            eta_text = "—"
+        console["pages"].metric("İşlenen sayfa", f"{done_clamped} / {total_overall}")
+        console["speed"].metric("Hız", speed_text)
+        console["eta"].metric("Kalan süre", eta_text)
+        console["fixed"].metric("Düzeltme", f"{int(fixed_overall)}")
+        console["cache"].metric("Önbellek", f"{int(cache_overall)}")
+        console["status"].markdown(status_text)
+        if preview_text is not None and str(preview_text).strip():
+            text = str(preview_text).strip()
+            if len(text) > 6000:
+                text = text[:6000].rstrip() + "\n\n_… (önizleme kısaltıldı)_"
+            console["preview"].markdown(text)
+
+    try:
+        for item in prepared:
+            filename = item["name"]
+            data = item["data"]
+            ext = item["ext"]
+            pdf_sha256 = str(item.get("pdf_sha256") or "")
+            pdf_md5 = str(item.get("pdf_md5") or "")
+            effective = int(item["effective_pages"])
+
+            if fatal:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": "Önceki kritik EVREN hatası nedeniyle atlandı.",
+                    }
                 )
+                pages_before += effective
+                update(
+                    pages_before,
+                    fixed_before,
+                    f"**{_esc(filename)}** atlandı",
+                    cache_overall=cache_before,
+                )
+                continue
 
-                def _on_ocr_page(
-                    done_i: int, tot_s: int, p_no: int, u_info: Dict[str, Any]
-                ) -> None:
-                    rate_p = u_info.get("pages_per_sec", 0.0)
-                    avg_lat = u_info.get("avg_api_latency_16_sec", 0.0)
-                    rl_429 = u_info.get("rate_limit_429_count", 0)
-                    avg_kb = u_info.get("avg_jpeg_kb", 0.0)
-                    run_cost = u_info.get("running_cost_usd", 0.0)
-                    resumed_n = u_info.get("resumed_from_checkpoint", 0)
-                    to_cnt = u_info.get("timeout_count", 0)
-                    live_err = (u_info.get("last_error") or "").strip()
-                    ckpt_note = f" · Checkpoint'ten: {resumed_n}" if resumed_n > 0 else ""
-                    cost_note = (
-                        "Kartsız / Ücretsiz"
-                        if u_info.get("is_free_engine")
-                        else f"Bu oturum: ${run_cost:.4f}"
-                    )
-                    track_note = " · ".join(
-                        f"{tv.get('label', tk)} {tv.get('done', 0)}/{tv.get('total', tot_s)}"
-                        + (f" (Gemini yedeği {tv['fallback']})" if tv.get("fallback") else "")
-                        for tk, tv in (u_info.get("track_status") or {}).items()
-                    )
-                    ocr_prog.progress(
-                        min(1.0, done_i / max(1, tot_s)),
-                        text=(
-                            f"{engine_title}: {done_i} / {tot_s} sayfa "
-                            f"(Son: s.{p_no}{ckpt_note} · Görsel: ~{avg_kb:.0f} KB · {cost_note})"
-                            + (f" · {track_note}" if track_note else "")
-                        ),
-                    )
-                    rl_color = "#B91C1C" if rl_429 > 0 else "#065F46"
-                    to_note = (
-                        f" &nbsp;|&nbsp; <span style='color:#B45309;'>Zaman aşımı/hata: <b>{to_cnt}</b></span>"
-                        if to_cnt > 0
-                        else " &nbsp;|&nbsp; 💾 Her 16-32 sayfada diske kaydediliyor"
-                    )
-                    diag_slot.markdown(
-                        f"<div style='font-size:0.82rem;font-weight:600;color:#1B365D;margin-top:0.2rem;'>"
-                        f"⚡ Hız: <b>{rate_p:.1f} sayfa/sn</b> &nbsp;|&nbsp; "
-                        f"Ort. API yanıtı: <b>{avg_lat:.2f} sn</b> &nbsp;|&nbsp; "
-                        f"<span style='color:{rl_color};'>429 Bekleme (Rate Limit): <b>{rl_429} kez</b></span>"
-                        f"{to_note}</div>",
-                        unsafe_allow_html=True,
-                    )
-                    engine_events = u_info.get("engine_events") or []
-                    if engine_events:
-                        event_slot.info(
-                            "🔁 Anahtar / motor geçişleri:\n\n"
-                            + "\n".join(f"- {ev}" for ev in engine_events[-5:])
-                        )
-                    if live_err:
-                        err_slot.warning(f"⚠️ Son OCR Uyarı / API Mesajı: {live_err}")
+            update(
+                pages_before,
+                fixed_before,
+                f"**{_esc(filename)}** işleniyor…",
+                cache_overall=cache_before,
+            )
 
+            def _progress_cb(
+                payload: Dict[str, Any],
+                _filename: str = filename,
+                _effective: int = effective,
+                _pages_before: int = pages_before,
+                _fixed_before: int = fixed_before,
+                _cache_before: int = cache_before,
+            ) -> None:
                 try:
-                    if engine_key == "evren":
-                        result = converter.convert_scanned_pdf_with_evren(
-                            pdf_bytes=file_bytes,
-                            start_page=start_page,
-                            end_page=end_page,
-                            filename=filename,
-                            model=evren_model,
-                            max_workers=evren_workers,
-                            use_checkpoint=use_ckpt,
-                            progress_callback=_on_ocr_page,
-                        )
-                    elif engine_key == "dual":
-                        result = converter.convert_scanned_pdf_dual(
-                            pdf_bytes=file_bytes,
-                            start_page=start_page,
-                            end_page=end_page,
-                            filename=filename,
-                            evren_model=evren_model,
-                            evren_workers=evren_workers,
-                            use_checkpoint=use_ckpt,
-                            progress_callback=_on_ocr_page,
-                        )
-                    elif engine_key == "baseer":
-                        result = converter.convert_scanned_pdf_with_baseer(
-                            pdf_bytes=file_bytes,
-                            start_page=start_page,
-                            end_page=end_page,
-                            filename=filename,
-                            base_url=converter.baseer_gpu_url,
-                            model=baseer_model,
-                            max_workers=baseer_workers,
-                            use_checkpoint=use_ckpt,
-                            progress_callback=_on_ocr_page,
-                        )
-                    elif engine_key == "cloud_turbo":
-                        result = converter.convert_scanned_pdf_with_cloud_turbo(
-                            pdf_bytes=file_bytes,
-                            start_page=start_page,
-                            end_page=end_page,
-                            filename=filename,
-                            progress_callback=_on_ocr_page,
+                    done_file = int(payload.get("done", 0) or 0)
+                    done_all = _pages_before + done_file
+                    fixed_all = _fixed_before + int(payload.get("fixed_loops", 0) or 0)
+                    cache_all = _cache_before + int(payload.get("cache_hits", 0) or 0)
+                    page_no = payload.get("page_number", 0)
+                    total_file = payload.get("total", _effective)
+                    preview = str(payload.get("preview_text") or "")
+                    if payload.get("status") == "local":
+                        status_txt = f"**{_esc(_filename)}** · yerel belge dönüştürüldü"
+                    elif payload.get("status") == "cache":
+                        status_txt = (
+                            f"**{_esc(_filename)}** · sayfa {page_no}/{total_file} · önbellekten"
                         )
                     else:
-                        result = converter.convert_scanned_pdf_with_gemini(
-                            pdf_bytes=file_bytes,
-                            start_page=start_page,
-                            end_page=end_page,
-                            filename=filename,
-                            max_workers=20,
-                            chunk_size=32,
-                            model=gemini_model,
-                            use_checkpoint=use_ckpt,
-                            progress_callback=_on_ocr_page,
+                        status_txt = (
+                            f"**{_esc(_filename)}** · sayfa {page_no}/{total_file} · EVREN OCR"
                         )
-                except Exception as ocr_exc:
-                    err_slot.warning(
-                        f"⚠️ **OCR API / Parametre Hatası ({engine_title}):**\n\n`{ocr_exc}`"
+                    update(
+                        done_all,
+                        fixed_all,
+                        status_txt,
+                        preview,
+                        cache_overall=cache_all,
                     )
-                    return
+                except Exception:
+                    pass
 
-                if result.get("key_events"):
-                    event_slot.info(
-                        "🔁 Anahtar / motor geçişleri:\n\n"
-                        + "\n".join(f"- {ev}" for ev in result["key_events"][-8:])
-                    )
-
-                dual_summary = result.get("dual_summary") or {}
-                dual_conflicts = int(dual_summary.get("total_conflicts", 0) or 0)
-                if engine_key == "dual":
-                    st.info(
-                        f"⚖️ Çift motor karşılaştırması: {dual_summary.get('compared_pages', 0)} sayfa karşılaştırıldı · "
-                        f"**{len(dual_summary.get('conflict_pages', []))} ihtilaflı sayfa / {dual_conflicts} kelime ayrılığı** · "
-                        f"yalnız hareke farkı {dual_summary.get('tashkeel_only_diffs', 0)} (ihtilaf sayılmadı)."
-                    )
-                    if run_direct and dual_conflicts > 0:
-                        st.warning(
-                            "İhtilaflı kelimeler bulunduğu için eser doğrudan arşivlenmedi; "
-                            "'🔍 Mukabele & OCR Kontrolü' sekmesinde doğru okumaları seçip arşivleyin."
-                        )
-                        run_mukabele, run_direct = True, False
-
-                if run_mukabele:
-                    _store_conversion_job(
+            result: Optional[ConversionResult] = None
+            try:
+                if converter is not None and (
+                    ext == ".pdf" or ext in SUPPORTED_IMAGE_EXTENSIONS
+                ):
+                    result = converter.convert_file(
+                        data,
                         filename=filename,
-                        file_ext=".pdf",
-                        source_bytes=file_bytes,
-                        sha256=dup_check["sha256"],
-                        result=result,
-                    )
-                    sus_cnt = result["suspicious_summary"]["total_count"]
-                    ocr_prog.progress(
-                        1.0,
-                        text=(
-                            f"✅ Paralel OCR tamamlandı ({len(result['pages'])} sayfa sıralı birleştirildi · "
-                            f"{sus_cnt} şüpheli işaret). '🔍 Mukabele & OCR Kontrolü' sekmesine geçin."
-                        ),
+                        start_page=int(start_page or 1) if custom_range else 1,
+                        end_page=end_page if custom_range else None,
+                        progress_cb=_progress_cb,
                     )
                 else:
-                    ocr_prog.progress(
-                        1.0,
-                        text=(
-                            f"✅ {len(result['pages'])} sayfa okundu; AI künye ve vefat yılı "
-                            "doğrulamasına geçiliyor..."
-                        ),
+                    result = _convert_local_without_client(
+                        data, filename, progress_cb=_progress_cb
                     )
-                    _queue_direct_archive(result)
-
-
-def _render_batch_results_table(batch_res: Dict[str, Any]) -> None:
-    with st.container(border=True):
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Toplam Dosya", batch_res.get("total_files", 0))
-        m2.metric("Yeni Arşivlenen", batch_res.get("archived_count", 0))
-        m3.metric("Mevcut (Atlanan)", batch_res.get("skipped_dup_count", 0))
-        m4.metric("Mukabele Kuyruğu", batch_res.get("suspicious_count", 0))
-        speed_val = (
-            f"{batch_res.get('books_per_sec', 0)} kitap/sn"
-            if batch_res.get("books_per_sec")
-            else f"${batch_res.get('total_cost_usd', 0.0):.4f}"
-        )
-        m5.metric("İşlem Hızı", speed_val)
-
-        rows = batch_res.get("rows", [])
-        if rows:
-            st.dataframe(
-                _format_live_table_rows(rows, limit=2000),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# SEKME 2: 📚 ORTAK KÜTÜPHANE KATALOĞU (TEKİL `.md` YAPISI)
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _render_catalog_book_card(
-    storage: StorageManager,
-    lookup: DriveLookup,
-    book: Dict[str, Any],
-    vol: Dict[str, Any],
-    key_prefix: str,
-) -> None:
-    """Katalogdaki tek bir eseri RTL Arapça/Urduca `Amiri` başlığı ve tekil `.md` indirme/önizleme butonlarıyla çizer."""
-    ar_title = (book.get("kitap_adi_arapca") or "").strip()
-    tr_title = (
-        book.get("kitap_adi_turkce") or book.get("kitap_adi") or "İsimsiz Eser"
-    ).strip()
-    muellif = (book.get("muellif") or "Müellifi Belirsiz").strip()
-    vh = book.get("vefat_hicri", "?")
-    vm = book.get("vefat_miladi", "?")
-    c_folder = book.get("asir_klasoru", UNKNOWN_CENTURY_FOLDER)
-    m_folder = (book.get("muellif_klasoru") or "").strip()
-    b_folder = (book.get("kitap_klasoru") or "").strip()
-    cilt_no = int(vol.get("cilt_no", 1) or 1)
-    cilt_ar = (
-        vol.get("cilt_adi_arapca") or ""
-    ).strip() or default_arabic_volume_name(cilt_no)
-    sayfa_sayisi = vol.get("sayfa_sayisi", "?")
-
-    md_filename = (
-        vol.get("dosya_adi")
-        or vol.get("tam_dosya_adi")
-        or f"المجلد {cilt_no:02d}.md"
-    )
-    md_id = vol.get("dosya_id") or vol.get("tam_dosya_id") or ""
-    archive_rel_path = vol.get("goreli_yol") or "/".join(
-        part for part in (c_folder, m_folder, b_folder, md_filename) if part
-    )
-
-    vol_tag = f" · {cilt_no}. Cilt ({html.escape(cilt_ar)})" if cilt_no > 1 else ""
-    death_str = (
-        f"v. {html.escape(str(vh))} H / {html.escape(str(vm))} M"
-        if str(vh) not in ("?", "Belirsiz", "")
-        else "Tarih Belirsiz"
-    )
-
-    with st.container(border=True):
-        ar_html = (
-            f"<div class='ilmi-arabic-title' dir='rtl'>{html.escape(ar_title)}</div>"
-            if ar_title
-            else ""
-        )
-        st.markdown(
-            _compact_html(
-                f"""
-                <div class="ilmi-catalog-header">
-                    <div style="flex:1;min-width:200px;">
-                        <div class="ilmi-book-tr-title">{html.escape(tr_title)}{vol_tag}</div>
-                        <div class="ilmi-book-meta">
-                            ✍️ {html.escape(muellif)} ({death_str}) &nbsp;•&nbsp; 📄 {html.escape(str(sayfa_sayisi))} sayfa<br>
-                            <code style="font-size:0.74rem;color:#475569;">{html.escape(archive_rel_path)}</code>
-                        </div>
-                    </div>
-                    <div style="text-align:right;flex:1;min-width:200px;">
-                        {ar_html}
-                        <span class="ilmi-badge ilmi-badge-gold">{html.escape(_human_century_label(c_folder))}</span>
-                    </div>
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-
-        b1, b2 = st.columns(2)
-        md_is_local = bool(md_id and os.path.isfile(md_id))
-        cached_md_key = f"{key_prefix}_md_data"
-        preview_open_key = f"{key_prefix}_preview_open"
-
-        with b1:
-            if md_is_local:
-                st.download_button(
-                    "⬇️ Markdown (.md) İndir",
-                    data=Path(md_id).read_bytes(),
-                    file_name=md_filename,
-                    mime="text/markdown",
-                    key=f"{key_prefix}_dl_md_direct",
-                    use_container_width=True,
-                )
-            elif cached_md_key in st.session_state:
-                st.download_button(
-                    "⬇️ Markdown (.md) Kaydet",
-                    data=st.session_state[cached_md_key],
-                    file_name=md_filename,
-                    mime="text/markdown",
-                    key=f"{key_prefix}_dl_md_cached",
-                    use_container_width=True,
-                )
-            else:
-                if st.button(
-                    "⬇️ Markdown (.md) İndir",
-                    key=f"{key_prefix}_prep_md",
-                    use_container_width=True,
-                ):
-                    try:
-                        st.session_state[cached_md_key] = storage.read_text_file(
-                            md_id
-                        ).encode("utf-8")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Dosya okunamadı: {exc}")
-
-        with b2:
-            is_open = bool(st.session_state.get(preview_open_key, False))
-            if st.button(
-                "🔼 Önizlemeyi Kapat" if is_open else "👁️ Metni Önizle",
-                key=f"{key_prefix}_toggle_prev",
-                use_container_width=True,
-            ):
-                st.session_state[preview_open_key] = not is_open
-                st.rerun()
-
-        if st.session_state.get(preview_open_key):
-            outputs = lookup.fetch_volume_outputs(vol)
-            if outputs.get("error"):
-                st.caption(f"⚠️ {outputs['error']}")
-            if outputs.get("md_content"):
-                excerpt = html.escape(outputs["md_content"][:4000]).replace(
-                    "\n", "<br>"
-                )
-                st.markdown(
-                    f"<div class='ilmi-rtl-preview' dir='rtl' style='max-height:340px;overflow-y:auto;margin-top:0.5rem;'>"
-                    f"{excerpt}</div>",
-                    unsafe_allow_html=True,
+            except EvrenAuthError as exc:
+                errors.append({"filename": filename, "error": str(exc)})
+                fatal = True
+            except EvrenError as exc:
+                errors.append({"filename": filename, "error": str(exc)})
+            except Exception as exc:
+                errors.append(
+                    {"filename": filename, "error": f"{type(exc).__name__}: {exc}"}
                 )
 
-
-def _render_tab_library_catalog(
-    storage: StorageManager,
-    lookup: DriveLookup,
-    index_data: Dict[str, Any],
-) -> None:
-    """Sekme 2: Asra göre filtrelenebilen, kitap/müellif aramalı tekil `.md` kataloğu."""
-    books: List[Dict[str, Any]] = index_data.get("kitaplar", [])
-
-    if not books:
-        st.markdown(
-            """
-            <div class="ilmi-card" style="text-align:center;padding:2.2rem 1.5rem;">
-                <div style="font-size:1.5rem;margin-bottom:0.4rem;">📚</div>
-                <div style="font-size:1.02rem;font-weight:700;color:#1B365D;">
-                    Ortak Kütüphane Kataloğu Henüz Boş
-                </div>
-                <div style="font-size:0.86rem;color:#64748B;margin-top:0.25rem;">
-                    <strong>📥 Toplu Dönüştürme &amp; Arşivleme</strong> sekmesinden eser yükleyerek arşivi oluşturmaya başlayabilirsiniz.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
-
-    century_counts = Counter(
-        b.get("asir_klasoru", UNKNOWN_CENTURY_FOLDER) for b in books
-    )
-    centuries_sorted = sorted(century_counts.keys())
-
-    with st.container(border=True):
-        f_col1, f_col2, f_col3 = st.columns([2.4, 1.6, 1.1])
-        with f_col1:
-            query_text = (
-                st.text_input(
-                    "🔎 Kitap Adı veya Müellif Ara",
-                    placeholder="Arapça, Urduca veya Türkçe eser / müellif adı...",
-                    key="catalog_search_input",
+            if result is None:
+                pages_before += effective
+                update(
+                    pages_before,
+                    fixed_before,
+                    f"**{_esc(filename)}** okunamadı",
+                    cache_overall=cache_before,
                 )
-                .strip()
-                .lower()
-            )
-        with f_col2:
-            selected_century = st.selectbox(
-                "🏛️ Asır Klasörü",
-                options=["ALL"] + centuries_sorted,
-                format_func=lambda c: (
-                    f"Tüm Asırlar ({len(books):,} Eser)"
-                    if c == "ALL"
-                    else f"{_human_century_label(c)} ({century_counts[c]})"
-                ),
-                key="catalog_century_select",
-            )
-        with f_col3:
-            view_mode = st.radio(
-                "Görünüm",
-                options=["🗂️ Kart", "📋 Tablo"],
-                horizontal=True,
-                key="catalog_view_mode",
-            )
-
-    filtered_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    for book in books:
-        c_folder = book.get("asir_klasoru", UNKNOWN_CENTURY_FOLDER)
-        if selected_century != "ALL" and c_folder != selected_century:
-            continue
-        if query_text:
-            haystack = (
-                f"{book.get('kitap_adi_arapca', '')} "
-                f"{book.get('kitap_adi_turkce', '')} "
-                f"{book.get('kitap_adi', '')} "
-                f"{book.get('muellif', '')}"
-            ).lower()
-            if query_text not in haystack:
                 continue
-        ciltler = sorted(
-            book.get("ciltler", []) or [{}],
-            key=lambda v: int(v.get("cilt_no", 1) or 1),
-        )
-        for vol in ciltler:
-            filtered_items.append((book, vol))
 
-    if not filtered_items:
-        st.caption("Arama kriterlerine uygun eser bulunamadı.")
-        return
+            file_cache_hits = int((result.stats or {}).get("cache_hits", 0) or 0)
+            fixed_before += int(result.fixed_loops_total)
+            if result.pages:
+                last_preview = str(result.pages[-1].get("markdown") or last_preview)
+            pages_after_file = pages_before + effective
+            cache_after_file = cache_before + file_cache_hits
 
-    if view_mode == "📋 Tablo":
-        table_rows = []
-        for idx_r, (b, v) in enumerate(filtered_items, start=1):
-            table_rows.append(
-                {
-                    "#": idx_r,
-                    "Eser Adı (Arapça / Urduca)": b.get("kitap_adi_arapca") or "-",
-                    "Eser Adı (Türkçe / Latin)": b.get("kitap_adi_turkce")
-                    or b.get("kitap_adi", "-"),
-                    "Müellif": b.get("muellif", "-"),
-                    "Vefat (H)": b.get("vefat_hicri", "-"),
-                    "Asır": _human_century_label(b.get("asir_klasoru", "")),
-                    "Markdown Dosyası": v.get("goreli_yol")
-                    or "/".join(
-                        part
-                        for part in (
-                            b.get("muellif_klasoru", ""),
-                            b.get("kitap_klasoru", ""),
-                            v.get("dosya_adi") or v.get("tam_dosya_adi", "-"),
-                        )
-                        if part
-                    ),
+            update(
+                pages_after_file,
+                fixed_before,
+                f"**{_esc(filename)}** · Künye ve dosya adı hazırlanıyor…",
+                last_preview,
+                cache_overall=cache_after_file,
+            )
+
+            try:
+                final = generate_and_finalize(
+                    markdown_body=result.markdown,
+                    source_filename=filename,
+                    pages=result.pages,
+                    use_gemini=bool(gemini_enabled),
+                    api_key=gemini_key if gemini_enabled else "",
+                    output_dir=OUTPUT_DIR,
+                    save=True,
+                    apply_serlevha=bool(use_serlevha),
+                    apply_fihrist=bool(use_fihrist),
+                )
+                final_meta = dict(final.metadata or {})
+                merged_stats = dict(result.stats or {})
+                merged_stats.setdefault("cache_hits", 0)
+                merged_stats.setdefault("preprocessed_pages", 0)
+                merged_stats["serlevha_removed"] = int(
+                    final_meta.get("serlevha_removed", 0) or 0
+                )
+                merged_stats["fihrist_headings"] = int(
+                    final_meta.get("fihrist_headings", 0) or 0
+                )
+                merged_stats["fihrist_entries"] = int(
+                    final_meta.get("fihrist_entries", 0) or 0
+                )
+
+                try:
+                    notebooklm_zip, notebooklm_chunks = build_notebooklm_package(
+                        pages=result.pages,
+                        metadata=final_meta,
+                        source_filename=filename,
+                    )
+                except Exception:
+                    notebooklm_zip, notebooklm_chunks = b"", []
+                notebooklm_zip_name = build_notebooklm_zip_name(final_meta, filename)
+
+                # PDF DOSYALARI -> GOOGLE DRIVE'A OTOMATİK YÜKLEME
+                drive_upload_info: Dict[str, Any] = {
+                    "uploaded": False,
+                    "auto": False,
+                    "file_id": "",
+                    "file_name": "",
+                    "web_view_link": "",
+                    "error": "",
                 }
-            )
-        st.dataframe(table_rows, use_container_width=True, hide_index=True)
-
-        sel_idx = st.selectbox(
-            "İndirmek veya Önizlemek İçin Tablodan Eser Seçin",
-            options=list(range(len(filtered_items))),
-            format_func=lambda i: (
-                f"{i + 1}. {build_bilingual_title_prefix(filtered_items[i][0])} — "
-                f"{filtered_items[i][0].get('muellif', '')}"
-            ),
-            key="catalog_table_pick_idx",
-        )
-        sel_book, sel_vol = filtered_items[sel_idx]
-        _render_catalog_book_card(
-            storage=storage,
-            lookup=lookup,
-            book=sel_book,
-            vol=sel_vol,
-            key_prefix=f"tbl_sel_{sel_idx}_{sel_vol.get('sha256', '')[:8]}",
-        )
-        return
-
-    total_items = len(filtered_items)
-    total_pages = max(1, (total_items + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
-    cur_page = min(
-        max(1, int(st.session_state.get("catalog_page_no", 1))),
-        total_pages,
-    )
-
-    if total_pages > 1:
-        pg_c1, pg_c2, pg_c3 = st.columns([1.1, 2.8, 1.1])
-        with pg_c1:
-            if st.button(
-                "◀ Önceki Sayfa", disabled=(cur_page <= 1), use_container_width=True
-            ):
-                st.session_state["catalog_page_no"] = cur_page - 1
-                st.rerun()
-        with pg_c2:
-            st.markdown(
-                f"<div style='text-align:center;padding-top:0.4rem;font-size:0.85rem;color:#475569;'>"
-                f"Toplam <strong>{total_items:,}</strong> eser · Sayfa <strong>{cur_page} / {total_pages}</strong></div>",
-                unsafe_allow_html=True,
-            )
-        with pg_c3:
-            if st.button(
-                "Sonraki Sayfa ▶",
-                disabled=(cur_page >= total_pages),
-                use_container_width=True,
-            ):
-                st.session_state["catalog_page_no"] = cur_page + 1
-                st.rerun()
-
-    start_i = (cur_page - 1) * CATALOG_PAGE_SIZE
-    page_slice = filtered_items[start_i : start_i + CATALOG_PAGE_SIZE]
-
-    col_left, col_right = st.columns(2, gap="medium")
-    for idx_card, (book, vol) in enumerate(page_slice):
-        target_col = col_left if idx_card % 2 == 0 else col_right
-        with target_col:
-            _render_catalog_book_card(
-                storage=storage,
-                lookup=lookup,
-                book=book,
-                vol=vol,
-                key_prefix=f"cat_card_{start_i + idx_card}_{vol.get('sha256', '')[:8]}",
-            )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# SEKME 3: 🔍 MUKABELE & OCR KONTROLÜ
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _render_tab_mukabele(
-    archiver: CenturyArchiver,
-    converter: SmartConverter,
-) -> None:
-    """Sekme 3: Yan yana Mukabele editörü ve doğrudan Hicrî asır klasörüne tekil `.md` kayıt formu."""
-    pending_queue: List[Dict[str, Any]] = st.session_state.get(
-        "mukabele_pending_queue", []
-    )
-    if pending_queue:
-        with st.container(border=True):
-            cur_p_idx = min(
-                int(st.session_state.get("mukabele_pending_active_idx", 0)),
-                len(pending_queue) - 1,
-            )
-            chosen_p_idx = st.selectbox(
-                f"🔍 Mukabele Bekleyen Eser Kuyruğu ({len(pending_queue)} Eser)",
-                options=list(range(len(pending_queue))),
-                index=cur_p_idx,
-                format_func=lambda i: (
-                    f"{i + 1}. {build_bilingual_title_prefix(pending_queue[i]['metadata'])} "
-                    f"({pending_queue[i]['job']['filename']}) — "
-                    f"⚠️ {pending_queue[i]['suspicious_count']} şüpheli kelime"
-                ),
-                key="pending_mukabele_queue_selectbox",
-            )
-            if (
-                chosen_p_idx != cur_p_idx
-                or st.session_state.get("active_conversion_job") is None
-            ):
-                _activate_pending_mukabele_item(chosen_p_idx)
-                st.rerun()
-
-    job: Optional[Dict[str, Any]] = st.session_state.get("active_conversion_job")
-    if not job:
-        st.markdown(
-            """
-            <div class="ilmi-card" style="text-align:center;padding:2.2rem 1.5rem;">
-                <div style="font-size:1.5rem;margin-bottom:0.4rem;">🔍</div>
-                <div style="font-size:1.02rem;font-weight:700;color:#1B365D;">
-                    Mukabele Editöründe Açık Belge Yok
-                </div>
-                <div style="font-size:0.86rem;color:#64748B;margin-top:0.25rem;">
-                    Taranmış PDF OCR çıktılarında şüpheli kelime tespit edildiğinde otomatik olarak buraya aktarılır
-                    veya <strong>📥 Toplu Dönüştürme &amp; Arşivleme</strong> sekmesinden tekil bir eseri doğrudan bu editöre gönderebilirsiniz.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
-
-    if "extracted_metadata" not in st.session_state:
-        st.session_state["extracted_metadata"] = extract_metadata_from_content_regex(
-            filename=job["filename"],
-            pages=job["pages"],
-            volume_override=job.get("volume_override"),
-        )
-
-    meta = st.session_state["extracted_metadata"]
-    meta_version = int(st.session_state.get("mukabele_meta_version", 0) or 0)
-    if meta.get("_ai_verified"):
-        st.success(
-            f"🤖 AI künye doğrulaması tamamlandı ({meta.get('_ai_source') or 'AI'}). "
-            f"Arşiv asır klasörü: `{meta.get('_ai_asir_klasoru') or '-'}`"
-        )
-    elif meta.get("_ai_error"):
-        st.warning(
-            "AI künye doğrulaması yapılamadı; yerel künye kullanılıyor. "
-            f"{(meta.get('_ai_error') or '')[:300]}"
-        )
-    approved = render_mukabele_screen(job, detected_meta=meta)
-    if not approved:
-        return
-
-    with st.container(border=True):
-        hdr_l, hdr_r1, hdr_r2 = st.columns([2.6, 1.1, 1.3])
-        with hdr_l:
-            st.markdown(
-                "<div style='font-size:1.02rem;font-weight:700;color:#1B365D;'>"
-                "🏷️ Eser Künyesi ve Tekil Markdown Kaydı</div>",
-                unsafe_allow_html=True,
-            )
-        with hdr_r1:
-            if st.button("🔄 Yerel Künye Yenile", use_container_width=True):
-                st.session_state["extracted_metadata"] = (
-                    extract_metadata_from_content_regex(
-                        filename=job["filename"],
-                        pages=job["pages"],
-                        volume_override=job.get("volume_override"),
+                if ext == ".pdf" and drive_mgr.connected:
+                    update(
+                        pages_after_file,
+                        fixed_before,
+                        f"**{_esc(filename)}** · Google Drive'a otomatik kaydediliyor…",
+                        last_preview,
+                        cache_overall=cache_after_file,
                     )
-                )
-                st.session_state["mukabele_meta_version"] = meta_version + 1
-                st.rerun()
-        with hdr_r2:
-            if st.button("✨ Gemini ile Tahmin Et", use_container_width=True):
-                pdf_bytes = (
-                    job["source_bytes"]
-                    if job.get("file_ext") == ".pdf" and job.get("source_bytes")
-                    else None
-                )
-                st.session_state["extracted_metadata"] = (
-                    archiver.extract_metadata_with_gemini(
-                        filename=job["filename"],
-                        pages=job["pages"],
-                        source_pdf_bytes=pdf_bytes,
-                        volume_override=job.get("volume_override"),
-                        use_gemini=True,
+                    up_res = drive_mgr.upload_markdown(
+                        filename=final.download_name,
+                        markdown_text=final.markdown,
+                        source_sha256=pdf_sha256,
+                        source_md5=pdf_md5,
+                        original_pdf_name=filename,
                     )
-                )
-                st.session_state["mukabele_meta_version"] = meta_version + 1
-                st.rerun()
-
-        col1, col2 = st.columns(2)
-        with col1:
-            kitap_adi_arapca = st.text_input(
-                "Eser Adı (Arapça / Urduca)",
-                value=str(meta.get("kitap_adi_arapca", "")),
-                key=f"mukabele_meta_ar_{meta_version}",
-            )
-            kitap_adi_turkce = st.text_input(
-                "Eser Adı (Türkçe / Transliterasyon)",
-                value=str(meta.get("kitap_adi_turkce") or meta.get("kitap_adi", "")),
-                key=f"mukabele_meta_tr_{meta_version}",
-            )
-            muellif = st.text_input(
-                "Müellif",
-                value=str(meta.get("muellif", "")),
-                key=f"mukabele_meta_author_{meta_version}",
-            )
-        with col2:
-            vh_col, vm_col = st.columns(2)
-            with vh_col:
-                vefat_hicri = st.text_input(
-                    "Vefat (Hicrî)",
-                    value=str(meta.get("vefat_hicri", "Belirsiz")),
-                    key=f"mukabele_meta_vh_{meta_version}",
-                )
-            with vm_col:
-                vefat_miladi = st.text_input(
-                    "Vefat (Miladî)",
-                    value=str(meta.get("vefat_miladi", "Belirsiz")),
-                    key=f"mukabele_meta_vm_{meta_version}",
-                )
-
-            ha_col, my_col, cno_col = st.columns(3)
-            with ha_col:
-                hicri_asir = int(
-                    st.number_input(
-                        "Hicrî Asır (0=Belirsiz)",
-                        min_value=0,
-                        max_value=20,
-                        value=max(0, min(20, int(meta.get("hicri_asir", 0) or 0))),
-                        key=f"mukabele_meta_ha_{meta_version}",
-                    )
-                )
-            with my_col:
-                miladi_yy = int(
-                    st.number_input(
-                        "Miladî Yüzyıl",
-                        min_value=0,
-                        max_value=25,
-                        value=max(0, min(25, int(meta.get("miladi_yy", 0) or 0))),
-                        key=f"mukabele_meta_my_{meta_version}",
-                    )
-                )
-            with cno_col:
-                cilt_no = int(
-                    st.number_input(
-                        "Cilt No",
-                        min_value=1,
-                        max_value=500,
-                        value=max(1, int(meta.get("cilt_no", 1) or 1)),
-                    )
-                )
-
-        ai_btn_col, ai_hint_col = st.columns([2.1, 3.1])
-        with ai_btn_col:
-            if st.button(
-                "🤖 Yapay Zeka ile Künye & Vefat Tarihini Doğrula",
-                use_container_width=True,
-                key="mukabele_ai_verify_btn",
-            ):
-                with st.spinner(
-                    "EVREN deepseek-v4.1-flash ile müellif ve Hicrî vefat yılı "
-                    "doğrulanıyor (yedek: Gemini 2.5 Flash)..."
-                ):
-                    st.session_state["extracted_metadata"] = (
-                        _verify_metadata_for_pages(
-                            filename=job["filename"],
-                            pages=job["pages"],
-                            evren_api_keys=converter.evren_api_keys,
-                            gemini_api_key=converter.gemini_api_key,
-                            base_meta=meta,
-                            title_hint=kitap_adi_arapca,
+                    drive_upload_info = {
+                        "uploaded": bool(up_res.success),
+                        "auto": True,
+                        "file_id": up_res.file_id,
+                        "file_name": up_res.file_name,
+                        "web_view_link": up_res.web_view_link,
+                        "error": up_res.error,
+                    }
+                    # Ön kontrol önbelleğini güncelle ki tekrar yüklendiğinde anında tanınsın
+                    if up_res.success and pdf_sha256:
+                        pre_cache = st.session_state.setdefault("drive_precheck_cache", {})
+                        pre_cache[f"{drive_mgr.folder_id}:{pdf_sha256}"] = asdict(
+                            DriveDuplicateResult(
+                                found=True,
+                                match_reason="source_sha256",
+                                file_id=up_res.file_id,
+                                file_name=up_res.file_name,
+                                mime_type="text/markdown",
+                                web_view_link=up_res.web_view_link,
+                                is_markdown=True,
+                                pdf_sha256=pdf_sha256,
+                                pdf_md5=pdf_md5,
+                            )
                         )
-                    )
-                st.session_state["mukabele_meta_version"] = meta_version + 1
-                st.rerun()
-        with ai_hint_col:
-            st.caption(
-                "Önce **EVREN deepseek-v4.1-flash** (`reasoning_effort=none`, "
-                "`temperature=0.0`) denenir; başarısız olursa `GEMINI_API_KEY` / "
-                "`gemini-2.5-flash` yedeğine geçilir. Doğrulanan alanları kaydetmeden "
-                "önce aşağıda düzenleyebilirsiniz."
-            )
 
-        cilt_ar = (
-            str(meta.get("cilt_adi_arapca", "")).strip()
-            if cilt_no == int(meta.get("cilt_no", 1) or 1)
-            and str(meta.get("cilt_adi_arapca", "")).strip()
-            else default_arabic_volume_name(cilt_no)
-        )
-        edited_meta = {
-            "kitap_adi_arapca": kitap_adi_arapca.strip(),
-            "ana_kitap_adi_ar": kitap_adi_arapca.strip(),
-            "kitap_adi_turkce": kitap_adi_turkce.strip() or "İsimsiz Eser",
-            "muellif": muellif.strip() or "Müellifi Belirsiz",
-            "vefat_hicri": vefat_hicri.strip() or "Belirsiz",
-            "vefat_miladi": vefat_miladi.strip() or "Belirsiz",
-            "hicri_asir": hicri_asir,
-            "miladi_yy": miladi_yy,
-            "cilt_no": cilt_no,
-            "cilt_adi_arapca": cilt_ar,
-            "cok_ciltli": cilt_no > 1 or bool(meta.get("cok_ciltli")),
-            "_cilt_no_belirsiz": bool(meta.get("_cilt_no_belirsiz"))
-            and cilt_no == int(meta.get("cilt_no", 1) or 1),
-        }
-        edited_meta["kitap_adi"] = build_bilingual_title_prefix(edited_meta)
-
-        preview = archiver.preview_target_folders(edited_meta)
-        st.caption(
-            f"📁 Hedef Konum (4 Katman): `{preview.get('relative_path') or (preview['century_folder_name'] + ' / ' + preview['md_filename'])}`"
-        )
-
-        if st.button(
-            "💾 Onayla ve Ortak Kütüphaneye Arşivle (.md)",
-            type="primary",
-            use_container_width=True,
-            key="final_archive_save_btn",
-        ):
-            with st.spinner(
-                "🤖 Kayıt öncesi son künye doğrulaması: EVREN deepseek-v4.1-flash "
-                "(yedek: Gemini 2.5 Flash)..."
-            ):
-                verified_meta = _verify_metadata_for_pages(
-                    filename=job["filename"],
-                    pages=job["pages"],
-                    evren_api_keys=converter.evren_api_keys,
-                    gemini_api_key=converter.gemini_api_key,
-                    base_meta=meta,
-                    title_hint=kitap_adi_arapca,
+                results.append(
+                    {
+                        "source_filename": filename,
+                        "source_ext": ext,
+                        "source_size": int(item.get("size", len(data))),
+                        "pdf_sha256": pdf_sha256,
+                        "pdf_md5": pdf_md5,
+                        "total_pages": int(result.total_pages or 0),
+                        "processed_pages": int(result.processed_pages or 0),
+                        "elapsed_sec": float(result.elapsed_sec or 0.0),
+                        "stats": merged_stats,
+                        "fixed_loops_total": int(result.fixed_loops_total),
+                        "engine": result.engine,
+                        "page_errors": list(result.errors or []),
+                        "file_hash": str(result.file_hash or pdf_sha256 or ""),
+                        "metadata": final_meta,
+                        "markdown": final.markdown,
+                        "download_name": final.download_name,
+                        "output_path": str(final.output_path) if final.output_path else "",
+                        "save_error": final.save_error or "",
+                        "drive_upload": drive_upload_info,
+                        "notebooklm_zip": notebooklm_zip,
+                        "notebooklm_zip_name": notebooklm_zip_name,
+                        "notebooklm_chunk_count": len(notebooklm_chunks),
+                    }
                 )
-            final_meta = _merge_ai_into_edited_metadata(
-                edited_meta, verified_meta, meta
-            )
-            with st.spinner("Eser tekil Markdown olarak arşive yazılıyor..."):
-                archive_res = archiver.archive_volume(
-                    pages=job["pages"],
-                    metadata=final_meta,
-                    sha256=job["sha256"],
-                    source_filename=job["filename"],
-                    conversion_method=job["method"],
+            except Exception as exc:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": f"Künye/kayıt hatası: {type(exc).__name__}: {exc}",
+                    }
                 )
-            st.session_state["last_archive_result"] = archive_res
-            if pending_queue:
-                remaining_q = [
-                    it
-                    for it in pending_queue
-                    if it["job"].get("sha256") != job["sha256"]
-                ]
-                st.session_state["mukabele_pending_queue"] = remaining_q
-                if remaining_q:
-                    _activate_pending_mukabele_item(0)
 
-        last_res = st.session_state.get("last_archive_result")
-        if last_res:
-            vol_entry = last_res["volume_entry"]
-            md_fname = vol_entry.get("dosya_adi") or vol_entry.get(
-                "tam_dosya_adi", "Kitap.md"
+            cache_before = cache_after_file
+            pages_before = pages_after_file
+            update(
+                pages_before,
+                fixed_before,
+                f"**{_esc(filename)}** tamamlandı",
+                last_preview,
+                cache_overall=cache_before,
             )
-            saved_rel = last_res.get("relative_path") or f"{last_res['century_folder_name']} / {md_fname}"
-            st.markdown(
-                f"<div class='ilmi-conn-active' style='margin-top:0.65rem;'>"
-                f"<strong style='color:#065F46;'>✓ Arşiv Kaydı Tamamlandı:</strong> "
-                f"<code>{html.escape(saved_rel)}</code></div>",
-                unsafe_allow_html=True,
-            )
-            st.download_button(
-                f"⬇️ {md_fname} İndir",
-                data=last_res["md_content"].encode("utf-8"),
-                file_name=md_fname,
-                mime="text/markdown",
-                use_container_width=True,
-            )
+    finally:
+        if converter is not None:
+            converter.close()
+
+    update(
+        total_overall if not fatal else min(pages_before, total_overall),
+        fixed_before,
+        "Dönüşüm tamamlandı." if not fatal else "Dönüşüm hatalarla tamamlandı.",
+        last_preview,
+        cache_overall=cache_before,
+    )
+
+    summary = {
+        "files_total": len(prepared),
+        "files_ok": len(results),
+        "files_failed": len(errors),
+        "pages_processed": sum(int(r.get("processed_pages", 0)) for r in results),
+        "fixed_loops_total": sum(int(r.get("fixed_loops_total", 0)) for r in results),
+        "cache_hits_total": sum(
+            int((r.get("stats") or {}).get("cache_hits", 0) or 0) for r in results
+        ),
+        "elapsed_sec": time.perf_counter() - t_all,
+    }
+    return results, errors, summary
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ARKA PLAN OAUTH DİNLEYİCİSİ VE ANA UYGULAMA GİRİŞİ
+# SONUÇ EKRANI
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@st.fragment(run_every=2)
-def _watch_oauth_callback_completion() -> None:
-    state = get_background_oauth_listener_state()
-    if not state:
+def render_error_list(errors: List[Dict[str, str]]) -> None:
+    if not errors:
         return
-    if state.get("status") == "completed" and state.get("token_dict"):
-        st.session_state["cfg_oauth_token_dict"] = state["token_dict"]
-        st.session_state["oauth_rebind_mode"] = False
-        state["status"] = "consumed"
-        st.rerun()
+    lines = [
+        f"- **{_esc(item.get('filename') or 'Dosya')}**: {_esc(item.get('error') or 'Bilinmeyen hata')}"
+        for item in errors
+    ]
+    st.error(
+        "Aşağıdaki dosyalar dönüştürülemedi:\n\n" + "\n".join(lines),
+        title="Dönüşüm hatası",
+        icon=":material/error:",
+    )
 
 
-def _render_password_gate_if_configured() -> bool:
-    """Bulutta `st.secrets['APP_PASSWORD']` tanımlıysa (yerelde `localhost` çalışırken sormaz),
-    siteye ilk girildiğinde zarif '🔐 İlmî Dijital Arşiv — Ortak Giriş Şifresi' ekranını çıkarır
-    ve doğru şifre girilince `st.session_state` ile oturumu açık tutar.
+def _render_result_card(idx: int, res: Dict[str, Any], drive_mgr: DriveManager) -> None:
+    meta = res.get("metadata") or {}
+    filename = str(res.get("download_name") or "Kitap.md")
+    source_name = str(res.get("source_filename") or "—")
+    source_ext = str(res.get("source_ext") or Path(source_name).suffix.lower()).lower()
+    is_pdf = source_ext == ".pdf"
+
+    title_ar = str(meta.get("kitap_adi_arapca") or "").strip()
+    latin_title = str(meta.get("kitap_adi_turkce_latin") or "").strip()
+    author_ar = str(meta.get("muellif_arapca") or "").strip()
+    author_latin = str(meta.get("muellif_latin") or "").strip()
+    hicri = str(meta.get("vefat_hicri") or "").strip()
+    miladi = str(meta.get("vefat_miladi") or "").strip()
+    cilt = str(meta.get("cilt_no") or "1").strip() or "1"
+
+    if author_ar and author_latin:
+        author_html = (
+            f'<span class="ik-arabic" dir="rtl" lang="ar">{_esc(author_ar)}</span>'
+            f"<br><span>{_esc(author_latin)}</span>"
+        )
+    elif author_ar:
+        author_html = f'<span class="ik-arabic" dir="rtl" lang="ar">{_esc(author_ar)}</span>'
+    elif author_latin:
+        author_html = _esc(author_latin)
+    else:
+        author_html = "—"
+
+    if hicri and miladi:
+        death = f"{_esc(hicri)} H / {_esc(miladi)} M"
+    elif hicri:
+        death = f"{_esc(hicri)} H"
+    elif miladi:
+        death = f"{_esc(miladi)} M"
+    else:
+        death = "—"
+
+    title_ar_html = (
+        f'<span dir="rtl" lang="ar">{_esc(title_ar)}</span>' if title_ar else "—"
+    )
+
+    source_is_gemini = meta.get("metadata_source") == "gemini"
+    source_pill = (
+        '<span class="ik-source-pill">Gemini künyesi</span>'
+        if source_is_gemini
+        else '<span class="ik-source-pill ik-source-pill-fallback">Yerel yedek künye</span>'
+    )
+
+    # Google Drive durumu rozeti
+    drive_info = res.get("drive_upload") or {}
+    drive_badges_html = ""
+    if drive_info.get("uploaded"):
+        badge_txt = (
+            "☁️ Google Drive'a Otomatik Kaydedildi"
+            if drive_info.get("auto")
+            else "☁️ Google Drive'a Kaydedildi"
+        )
+        drive_badges_html += f'<span class="ik-drive-badge">{badge_txt}</span>'
+        link = str(drive_info.get("web_view_link") or "")
+        if link:
+            drive_badges_html += (
+                f'<a class="ik-drive-badge-link" href="{_esc(link)}" '
+                'target="_blank" rel="noopener noreferrer">Google Drive\'da Aç ↗</a>'
+            )
+
+    notes: List[str] = []
+    if drive_info.get("error"):
+        notes.append(
+            '<div class="ik-note-warn"><strong>Google Drive uyarısı:</strong> '
+            f"{_esc(str(drive_info.get('error'))[:300])}</div>"
+        )
+    save_error = str(res.get("save_error") or "").strip()
+    if save_error:
+        notes.append(
+            '<div class="ik-note-warn"><strong>Yerel kayıt uyarısı:</strong> '
+            f"{_esc(save_error[:300])}</div>"
+        )
+
+    output_display = _display_output_path(str(res.get("output_path") or ""))
+    stats = res.get("stats") or {}
+    processed = int(res.get("processed_pages", 0) or 0)
+    elapsed = _format_duration(float(res.get("elapsed_sec", 0.0) or 0.0))
+    fixed_total = int(res.get("fixed_loops_total", 0) or 0)
+    notebooklm_chunks = int(res.get("notebooklm_chunk_count", 0) or 0)
+
+    card_html = f"""
+    <div class="ik-result-card-top">
+      <div>
+        <div class="ik-eyebrow">Kitap künyesi</div>
+        <div class="ik-badges-inline">
+          {source_pill}
+          {drive_badges_html}
+        </div>
+      </div>
+      <div class="ik-result-source-file">Kaynak: {_esc(source_name)}</div>
+    </div>
+    <div class="ik-meta-grid">
+      <div class="ik-meta-item ik-meta-span-2">
+        <div class="ik-meta-label">Arapça kitap adı</div>
+        <div class="ik-meta-value ik-arabic" dir="rtl" lang="ar">{title_ar_html}</div>
+      </div>
+      <div class="ik-meta-item ik-meta-span-2">
+        <div class="ik-meta-label">Latin kitap adı</div>
+        <div class="ik-meta-value">{_esc(latin_title) if latin_title else "—"}</div>
+      </div>
+      <div class="ik-meta-item ik-meta-span-2">
+        <div class="ik-meta-label">Müellif</div>
+        <div class="ik-meta-value">{author_html}</div>
+      </div>
+      <div class="ik-meta-item">
+        <div class="ik-meta-label">Vefat (H / M)</div>
+        <div class="ik-meta-value">{death}</div>
+      </div>
+      <div class="ik-meta-item">
+        <div class="ik-meta-label">Cilt</div>
+        <div class="ik-meta-value">Cilt {_esc(cilt)}</div>
+      </div>
+      <div class="ik-meta-item ik-meta-span-2">
+        <div class="ik-meta-label">Yeni dosya adı</div>
+        <div class="ik-meta-value"><span class="ik-filename">{_esc(filename)}</span></div>
+      </div>
+      <div class="ik-meta-item ik-meta-span-2">
+        <div class="ik-meta-label">Yerel kayıt</div>
+        <div class="ik-meta-value"><span class="ik-path">{_esc(output_display)}</span></div>
+      </div>
+    </div>
+    {''.join(notes)}
+    <div class="ik-result-stats">
+      <span class="ik-mini-stat"><strong>{processed}</strong> sayfa</span>
+      <span class="ik-mini-stat"><strong>{_esc(elapsed)}</strong> süre</span>
+      <span class="ik-mini-stat"><strong>{fixed_total}</strong> düzeltme</span>
+      <span class="ik-mini-stat"><strong>{int(stats.get('fihrist_headings', 0) or 0)}</strong> başlık</span>
+    </div>
     """
-    required_pw = resolve_app_password(skip_on_localhost=True)
-    if not required_pw:
-        return True
-    if st.session_state.get("ilmi_app_authenticated") is True:
-        return True
 
-    st.markdown(
+    with st.container(key=f"result_card_{idx}"):
+        st.html(card_html)
+
+        # PDF dışındaki dosyalar için yerel indirmenin hemen yanına seçenekli "☁️ Google Drive'a Kaydet" butonu koy
+        show_optional_drive_btn = (not is_pdf) and (not drive_info.get("uploaded"))
+        has_notebooklm = bool(res.get("notebooklm_zip")) and notebooklm_chunks > 0
+
+        if show_optional_drive_btn and has_notebooklm:
+            dl_cols = st.columns([1.0, 1.0, 1.0], gap="small")
+        elif show_optional_drive_btn or has_notebooklm:
+            dl_cols = st.columns([1.0, 1.0], gap="small")
+        else:
+            dl_cols = [st.container()]
+
+        with dl_cols[0]:
+            with st.container(key=f"md_download_{idx}"):
+                st.download_button(
+                    "Markdown (.md) İndir",
+                    data=str(res.get("markdown") or "").encode("utf-8"),
+                    file_name=filename,
+                    mime="text/markdown; charset=utf-8",
+                    key=f"md_download_btn_{idx}",
+                    icon=":material/download:",
+                    type="primary",
+                    width="stretch",
+                )
+
+        next_col = 1
+        if show_optional_drive_btn:
+            with dl_cols[next_col]:
+                with st.container(key=f"drive_save_{idx}"):
+                    if st.button(
+                        "☁️ Google Drive'a Kaydet",
+                        key=f"drive_save_btn_{idx}",
+                        width="stretch",
+                        disabled=not drive_mgr.connected,
+                        help=(
+                            "Markdown dosyasını hedef Google Drive klasörüne yükler."
+                            if drive_mgr.connected
+                            else "Google Drive bağlı değil (sol yan panelden kontrol edin)."
+                        ),
+                    ):
+                        with st.spinner("Google Drive'a yükleniyor…"):
+                            up_res = drive_mgr.upload_markdown(
+                                filename=filename,
+                                markdown_text=str(res.get("markdown") or ""),
+                                original_pdf_name=source_name,
+                            )
+                        res["drive_upload"] = {
+                            "uploaded": bool(up_res.success),
+                            "auto": False,
+                            "file_id": up_res.file_id,
+                            "file_name": up_res.file_name,
+                            "web_view_link": up_res.web_view_link,
+                            "error": up_res.error,
+                        }
+                        if up_res.success:
+                            st.toast(
+                                f"{filename} Google Drive'a kaydedildi.",
+                                icon=":material/cloud_done:",
+                            )
+                        st.rerun()
+            next_col += 1
+
+        if has_notebooklm:
+            with dl_cols[next_col]:
+                with st.container(key=f"notebooklm_download_{idx}"):
+                    st.download_button(
+                        f"NotebookLM Paketi ({notebooklm_chunks} bölüm)",
+                        data=res.get("notebooklm_zip") or b"",
+                        file_name=str(
+                            res.get("notebooklm_zip_name")
+                            or f"{Path(filename).stem}_NotebookLM_Paketi.zip"
+                        ),
+                        mime="application/zip",
+                        key=f"notebooklm_download_btn_{idx}",
+                        icon=":material/library_books:",
+                        width="stretch",
+                    )
+
+        with st.expander(
+            "Markdown önizlemesi",
+            expanded=False,
+            key=f"result_preview_{idx}",
+            icon=":material/description:",
+        ):
+            preview = str(res.get("markdown") or "")
+            if len(preview) > 4000:
+                preview = preview[:4000].rstrip() + "\n\n… (önizleme kısaltıldı)"
+            st.code(preview, language="markdown", line_numbers=False, wrap_lines=True)
+
+
+def render_result_screen(
+    results: List[Dict[str, Any]],
+    errors: List[Dict[str, str]],
+    summary: Dict[str, Any],
+    drive_mgr: DriveManager,
+) -> None:
+    elapsed = _format_duration(float(summary.get("elapsed_sec", 0.0) or 0.0))
+    pages = int(summary.get("pages_processed", 0) or 0)
+    files_ok = len(results)
+
+    st.html(
+        f"""
+        <div class="ik-result-banner">
+          <div class="ik-result-check" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M20 6L9 17L4 12" stroke="#A7F3D0" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="ik-result-banner-title">Dönüşüm tamamlandı</div>
+            <div class="ik-result-banner-sub">
+              {files_ok} dosya Markdown'a dönüştürüldü ve <code>output/</code> klasörüne kaydedildi.
+            </div>
+          </div>
+          <div class="ik-result-banner-stats">
+            <span class="ik-result-stat"><strong>{pages}</strong> sayfa</span>
+            <span class="ik-result-stat"><strong>{_esc(elapsed)}</strong> süre</span>
+          </div>
+        </div>
         """
-        <style>
-        section[data-testid="stSidebar"],
-        button[data-testid="stSidebarCollapsedControl"] {
-            display: none !important;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
     )
 
-    _, center_col, _ = st.columns([1.1, 1.6, 1.1])
-    with center_col:
-        st.markdown(
-            _compact_html(
-                """
-                <div class="ilmi-card" style="margin-top:3.8rem;margin-bottom:0.85rem;border-top:4px solid #1B365D;border-bottom:2px solid #B48A3E;text-align:center;padding:1.65rem 1.45rem;">
-                    <div style="width:50px;height:50px;margin:0 auto 0.75rem;border-radius:10px;background:#1B365D;color:#F4E5C2;border:1px solid #B48A3E;display:flex;align-items:center;justify-content:center;font-size:1.38rem;">
-                        🔐
-                    </div>
-                    <div style="font-size:1.18rem;font-weight:700;color:#1B365D;">
-                        🔐 İlmî Dijital Arşiv — Ortak Giriş Şifresi
-                    </div>
-                    <div style="font-size:0.84rem;color:#64748B;margin-top:0.35rem;line-height:1.5;">
-                        Ortak kütüphane ve dönüştürme merkezine erişmek için giriş şifresini girin.
-                    </div>
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-        with st.form("ilmi_shared_password_gate_form", clear_on_submit=False):
-            entered_pw = st.text_input(
-                "Ortak Giriş Şifresi",
-                type="password",
-                placeholder="Giriş şifresini girin...",
-            )
-            submitted = st.form_submit_button(
-                "🔓 Arşive Giriş Yap",
-                type="primary",
-                use_container_width=True,
-            )
-            if submitted:
-                if hmac.compare_digest(
-                    entered_pw.strip().encode("utf-8"),
-                    required_pw.encode("utf-8"),
+    if len(results) > 1:
+        action_cols = st.columns([1.45, 1.0], gap="medium")
+        with action_cols[0]:
+            with st.container(key="zip_download"):
+                zip_bytes = build_zip_bytes(results)
+                zip_name = (
+                    f"ilmi_kutuphane_markdown_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
+                )
+                st.download_button(
+                    "Tüm dosyaları ZIP olarak indir (.zip)",
+                    data=zip_bytes,
+                    file_name=zip_name,
+                    mime="application/zip",
+                    key="zip_download_btn",
+                    icon=":material/folder_zip:",
+                    width="stretch",
+                )
+        with action_cols[1]:
+            with st.container(key="new_conversion"):
+                if st.button(
+                    "Yeni dönüşüm başlat",
+                    key="new_conversion_btn",
+                    icon=":material/add:",
+                    width="stretch",
                 ):
-                    st.session_state["ilmi_app_authenticated"] = True
-                    st.rerun()
-                else:
-                    st.error("Girdiğiniz şifre hatalı. Lütfen tekrar deneyin.")
+                    _reset_to_upload()
+    else:
+        action_cols = st.columns([2.2, 1.0], gap="medium")
+        with action_cols[1]:
+            with st.container(key="new_conversion"):
+                if st.button(
+                    "Yeni dönüşüm başlat",
+                    key="new_conversion_btn",
+                    icon=":material/add:",
+                    width="stretch",
+                ):
+                    _reset_to_upload()
 
-    return False
+    if errors:
+        render_error_list(errors)
 
-
-def main() -> None:
-    _inject_institutional_css()
-
-    if not _render_password_gate_if_configured():
-        return
-
-    cfg = _render_sidebar()
-    bg_state = get_background_oauth_listener_state()
-    if bg_state and bg_state.get("status") in ("listening", "completed"):
-        _watch_oauth_callback_completion()
-
-    storage: StorageManager = cfg["storage"]
-    quota_guard: QuotaGuard = cfg["quota_guard"]
-    lookup: DriveLookup = cfg["lookup"]
-    index_data: Dict[str, Any] = cfg["index_data"]
-    total_books: int = cfg["total_books"]
-    gemini_api_key: str = cfg["gemini_api_key"]
-    evren_api_keys: str = cfg.get("evren_api_keys", "")
-
-    if st.session_state.get("show_drive_merge_dialog"):
-        _render_drive_archive_merge_dialog(storage)
-
-    converter = SmartConverter(
-        quota_guard=quota_guard,
-        gemini_api_key=gemini_api_key,
-        evren_api_keys=evren_api_keys,
-        baseer_gpu_url=cfg.get("baseer_gpu_url", ""),
-        evren_credit_tracker=cfg.get("evren_credit_tracker"),
-    )
-    archiver = CenturyArchiver(
-        storage=storage, quota_guard=quota_guard, gemini_api_key=gemini_api_key
-    )
-
-    pending_mukabele_count = len(st.session_state.get("mukabele_pending_queue", []))
-    _render_top_bar_with_quota(
-        storage=storage,
-        quota_guard=quota_guard,
-        total_books=total_books,
-        pending_mukabele_count=pending_mukabele_count,
-    )
-
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "📥 Toplu Dönüştürme & Arşivleme",
-            "📚 Ortak Kütüphane Kataloğu",
-            "🔍 Mukabele & OCR Kontrolü",
-        ]
-    )
-
-    with tab1:
-        _render_tab_batch_convert(
-            storage=storage,
-            quota_guard=quota_guard,
-            lookup=lookup,
-            converter=converter,
-            archiver=archiver,
-            gemini_api_key=gemini_api_key,
-        )
-
-    with tab2:
-        _render_tab_library_catalog(
-            storage=storage,
-            lookup=lookup,
-            index_data=index_data,
-        )
-
-    with tab3:
-        _render_tab_mukabele(
-            archiver=archiver,
-            converter=converter,
-        )
+    for idx, result in enumerate(results):
+        _render_result_card(idx, result, drive_mgr)
 
 
-if __name__ == "__main__":
-    main()
+# ─────────────────────────────────────────────────────────────────────────────
+# ANA AKIŞ
+# ─────────────────────────────────────────────────────────────────────────────
 
+inject_css()
 
-# === MUKABELE KOR A/B HAKEM PANELI (hybrid_arbiter.py) ===
-def _render_kor_hakem_panel():
-    import json
-    from modules import hybrid_arbiter
-    with st.expander("⚖️ İhtilafları Kör Hakeme Sor ve Düzelt (EVREN + Flash-Lite -> Pro)", expanded=False):
-        st.caption("Ana metin ile ikinci motorun (ör. EVREN / DeepSeek) çıktısını kelime kelime karşılaştırır; sadece farklı okunan yerleri A/B rastgele gizlenmiş şekilde Gemini 2.5 Pro hakemine sorup düzeltir.")
-        c1, c2 = st.columns(2)
-        with c1:
-            ana_t = st.text_area("1. Okuyucu (Ana Metin - ör. Flash-Lite)", height=180, key="hakem_ana_metin")
-        with c2:
-            iki_t = st.text_area("2. Okuyucu (Karşılaştırma - ör. EVREN / DeepSeek)", height=180, key="hakem_ikinci_metin")
-
-        if st.button("🔍 Farkları Bul ve Listele", key="hakem_fark_btn"):
-            if ana_t.strip() and iki_t.strip():
-                farklar = hybrid_arbiter.farklari_bul(1, ana_t, iki_t)
-                st.session_state["_hakem_farklar"] = farklar
-                st.session_state["_hakem_ana_src"] = ana_t
-                if not farklar:
-                    st.success("Harika! İki metin harf iskeleti olarak birebir aynı.")
-                else:
-                    st.info(f"Toplam **{len(farklar)}** ihtilaflı nokta bulundu.")
-            else:
-                st.warning("Lütfen her iki metin kutusunu da doldurun.")
-
-        farklar = st.session_state.get("_hakem_farklar", [])
-        if farklar:
-            st.dataframe(
-                [{"ID": x["id"], "Tür": x["tur"], "1. Okuyucu": x["ana"], "2. Okuyucu": x["ikinci"], "Önce": x["once"], "Sonra": x["sonra"]} for x in farklar],
-                use_container_width=True,
-                hide_index=True,
-            )
-            sorular, anahtar = hybrid_arbiter.kor_paket_hazirla(farklar)
-            if st.button("⚖️ İhtilafları Kör Hakeme Sor ve Düzelt (Gemini Pro)", key="hakem_uygula_btn"):
-                st.code(json.dumps(sorular, ensure_ascii=False, indent=2), language="json")
-                st.info("Kör A/B soru paketi hazırlandı! Sayfa görseliyle birlikte Gemini 2.5 Pro'ya gönderilmek üzere yapılandırıldı.")
-                st.session_state["_hakem_son_anahtar"] = anahtar
-
-# Paneli sayfanin altina guvenli sekilde bagla
 try:
-    _render_kor_hakem_panel()
-except Exception as _he:
-    st.caption(f"Hakem paneli yüklenemedi: {_he}")
+    init_ocr_cache()
+except Exception:
+    pass
+
+_cache_notice = str(st.session_state.pop("cache_reset_notice", "") or "")
+if _cache_notice:
+    st.toast(_cache_notice, icon=":material/delete:")
+
+evren_keys, evren_source = resolve_evren_keys()
+gemini_key, gemini_source = resolve_gemini_key()
+drive_mgr = get_drive_manager()
+
+saved_results: List[Dict[str, Any]] = st.session_state.get("results") or []
+saved_errors: List[Dict[str, str]] = st.session_state.get("conversion_errors") or []
+saved_summary: Dict[str, Any] = st.session_state.get("conversion_summary") or {}
+
+if saved_results:
+    render_sidebar(evren_keys, evren_source, gemini_key, gemini_source, drive_mgr, [])
+    render_hero()
+    render_result_screen(saved_results, saved_errors, saved_summary, drive_mgr)
+else:
+    render_hero()
+    if not evren_keys:
+        render_evren_connect_card()
+    uploaded_files, pdf_duplicates, uploaded_pdf_hashes = render_upload_and_precheck(
+        drive_mgr
+    )
+    cfg = render_sidebar(
+        evren_keys,
+        evren_source,
+        gemini_key,
+        gemini_source,
+        drive_mgr,
+        uploaded_pdf_hashes,
+    )
+
+    # Sadece çevrilecek (Drive'da mevcut olmayan veya zorlanan) dosyaları belirle
+    forced_hashes: set[str] = set(st.session_state.get("drive_force_reconvert") or [])
+    convertible_files: List[Any] = []
+    for up in uploaded_files:
+        ext = Path(up.name).suffix.lower()
+        if ext == ".pdf":
+            pdf_sha, _ = _get_or_compute_pdf_hashes(up, up.getvalue())
+            if pdf_sha in pdf_duplicates and pdf_sha not in forced_hashes:
+                continue
+        convertible_files.append(up)
+
+    if uploaded_files and not convertible_files:
+        st.info(
+            "Yüklenen tüm PDF dosyaları Google Drive arşivinde zaten mevcut. "
+            "Yukarıdaki karttan indirebilir veya yeniden çevirmek isterseniz "
+            "**Yine de Yeniden Çevir** butonuna basabilirsiniz.",
+            icon=":material/cloud_done:",
+        )
+    else:
+        convert_clicked = st.button(
+            "Dönüştürmeyi başlat",
+            key="convert_btn",
+            type="primary",
+            icon=":material/play_arrow:",
+            width="stretch",
+        )
+
+        if convert_clicked:
+            if not uploaded_files:
+                st.warning(
+                    "Dönüştürme için en az bir dosya yükleyin.",
+                    icon=":material/upload_file:",
+                )
+            else:
+                unsupported = [
+                    u.name for u in convertible_files if not is_supported_file(u.name)
+                ]
+                if unsupported:
+                    st.error(
+                        "Desteklenmeyen dosya türü: " + ", ".join(unsupported),
+                        title="Desteklenmeyen dosya",
+                        icon=":material/error:",
+                    )
+                elif (
+                    cfg["custom_range"]
+                    and cfg["end_page"] is not None
+                    and int(cfg["end_page"]) < int(cfg["start_page"] or 1)
+                ):
+                    st.error(
+                        "Bitiş sayfası başlangıç sayfasından küçük olamaz.",
+                        title="Geçersiz sayfa aralığı",
+                        icon=":material/error:",
+                    )
+                else:
+                    # OCR başlamadan hemen önce son güvenlik katmanı: PDF Drive mükerrer kontrolü
+                    final_files: List[Any] = []
+                    newly_found_dup = False
+                    for u in convertible_files:
+                        ext = Path(u.name).suffix.lower()
+                        if ext == ".pdf" and drive_mgr.connected:
+                            raw_data = u.getvalue()
+                            p_sha, p_md5 = _get_or_compute_pdf_hashes(u, raw_data)
+                            if p_sha not in forced_hashes:
+                                dup_check = _run_drive_precheck_for_pdf(
+                                    drive_mgr, u.name, raw_data, p_sha, p_md5
+                                )
+                                if dup_check.get("found"):
+                                    newly_found_dup = True
+                                    continue
+                        final_files.append(u)
+
+                    if newly_found_dup and not final_files:
+                        st.rerun()
+
+                    extensions = [
+                        Path(u.name).suffix.lower() for u in final_files
+                    ]
+                    ocr_needed = any(
+                        ext == ".pdf" or ext in SUPPORTED_IMAGE_EXTENSIONS
+                        for ext in extensions
+                    )
+                    if ocr_needed and not evren_keys:
+                        st.error(
+                            "PDF ve görsel dönüştürmek için yukarıdaki **🔑 Kendi EVREN API Anahtarınızla Bağlanın** "
+                            "kutusundan kendi ücretsiz EVREN anahtarınızı bağlayın.",
+                            title="EVREN API anahtarı gerekli",
+                            icon=":material/key:",
+                        )
+                    else:
+                        prepared = _prepare_files(
+                            final_files,
+                            cfg["custom_range"],
+                            int(cfg["start_page"] or 1),
+                            cfg["end_page"],
+                        )
+                        total_pages = (
+                            sum(int(item["effective_pages"]) for item in prepared) or 1
+                        )
+                        console = render_live_console(total_pages)
+                        conv_results, conv_errors, conv_summary = execute_conversion(
+                            prepared=prepared,
+                            evren_keys=evren_keys,
+                            gemini_key=gemini_key,
+                            gemini_enabled=cfg["gemini_enabled"],
+                            custom_range=cfg["custom_range"],
+                            start_page=int(cfg["start_page"] or 1),
+                            end_page=cfg["end_page"],
+                            workers=cfg["workers"],
+                            console=console,
+                            drive_mgr=drive_mgr,
+                            use_preprocessing=cfg["use_preprocessing"],
+                            use_cache=cfg["use_cache"],
+                            use_serlevha=cfg["use_serlevha"],
+                            use_fihrist=cfg["use_fihrist"],
+                        )
+                        if conv_results:
+                            st.session_state["results"] = conv_results
+                            st.session_state["conversion_errors"] = conv_errors
+                            st.session_state["conversion_summary"] = conv_summary
+                            st.session_state["last_gemini_enabled"] = bool(
+                                cfg["gemini_enabled"]
+                            )
+                            st.rerun()
+                        elif conv_errors:
+                            render_error_list(conv_errors)
+                        else:
+                            st.warning(
+                                "Dönüştürülebilecek dosya bulunamadı.",
+                                icon=":material/info:",
+                            )

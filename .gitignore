@@ -10,12 +10,20 @@ STREAMLIT_SECRETS_KOPYALA.txt
 .env
 .env.*
 
-# Yerel Kütüphane, OCR Checkpoint Kayıtları ve Python Önbellek Klasörleri
+# Yerel Kütüphane, OCR Checkpoint Kayıtları, Çıktılar ve Python Önbellek Klasörleri
 Ortak_Ilmi_Kutuphane/
+output/
+legacy/
 *checkpoint*
+ocr_cache.db*
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Geçici test ve bakım betikleri
+verify*.py
+rebuild.py
+move_method.py
 
 # Sanal Ortam ve İşletim Sistemi Dosyaları
 .venv/
